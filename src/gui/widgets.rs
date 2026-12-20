@@ -5,6 +5,11 @@ use crate::categories::Category;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use std::sync::Arc;
 
+pub const CARD_H: f32 = 78.0;
+const SUB_ROW_H: f32 = 36.0;
+const SUB_ROW_GAP: f32 = 6.0;
+const HEADER_H: f32 = 74.0;
+
 pub fn with_alpha(c: Color32, alpha: f32) -> Color32 {
     let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
@@ -14,6 +19,36 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+pub fn fmt_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn plural_files(n: usize) -> &'static str {
+    let n100 = n % 100;
+    let n10 = n % 10;
+    if (11..=14).contains(&n100) {
+        "файлов"
+    } else if n10 == 1 {
+        "файл"
+    } else if (2..=4).contains(&n10) {
+        "файла"
+    } else {
+        "файлов"
+    }
+}
+
+pub fn format_files_count(n: usize) -> String {
+    format!("{} {}", fmt_thousands(n), plural_files(n))
 }
 
 /// Мелкий заголовок секции с разрядкой (tracking).
@@ -37,7 +72,6 @@ pub fn tracked_label(ui: &mut egui::Ui, text: &str, size: f32, color: Color32, t
 }
 
 /// Прижимает содержимое к правому краю текущей строки, не раздувая её ширину.
-/// Использовать вместо `ui.with_layout(right_to_left, ...)` внутри `ui.horizontal(...)`.
 pub fn right_to_left_row<R>(ui: &mut egui::Ui, height: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let w = ui.available_width().max(0.0);
     ui.allocate_ui_with_layout(Vec2::new(w, height), egui::Layout::right_to_left(egui::Align::Center), add)
@@ -81,7 +115,6 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str, width: f32, height: f32, en
     };
     let radius = CornerRadius::same(RADIUS_BUTTON);
     let painter = ui.painter();
-    // мягкое свечение
     if glow.a() > 0 {
         painter.rect_filled(rect.expand(3.0), CornerRadius::same(RADIUS_BUTTON + 3), glow);
     }
@@ -192,7 +225,11 @@ pub fn progress_bar(ui: &mut egui::Ui, width: f32, height: f32, cur: usize, tota
         let x1 = (rect.left() + pos + seg_w).min(rect.right());
         if x1 > x0 + 1.0 {
             let clipped = painter.with_clip_rect(rect);
-            clipped.rect_filled(Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom())), radius, fill_color);
+            clipped.rect_filled(
+                Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom())),
+                radius,
+                fill_color,
+            );
         }
         ui.ctx().request_repaint();
     } else {
@@ -205,9 +242,27 @@ pub fn progress_bar(ui: &mut egui::Ui, width: f32, height: f32, cur: usize, tota
     }
 }
 
-pub struct CardResult {
-    pub toggled: bool,
-    pub hero_toggled: bool,
+// ==================== Карточка категории с подкатегориями ====================
+
+/// Высота раскрытой карточки с `n_subs` подкатегориями (сетка 2 колонки).
+pub fn expanded_card_height(n_subs: usize) -> f32 {
+    let rows = ((n_subs + 1) / 2).max(1) as f32;
+    94.0 + rows * (SUB_ROW_H + SUB_ROW_GAP)
+}
+
+pub struct SubRowInfo<'a> {
+    pub label: &'a str,
+    pub count: Option<usize>,
+    pub checked: bool,
+    pub badge_new: bool,
+    pub warning: &'a str,
+    pub tooltip: &'a str,
+}
+
+pub struct CardAction {
+    pub toggle_main: bool,
+    pub toggle_expand: bool,
+    pub toggled_sub: Option<usize>,
 }
 
 fn paint_check(painter: &egui::Painter, rect: Rect, color: Color32) {
@@ -250,90 +305,74 @@ fn paint_checkbox(
     }
 }
 
-/// Карточка категории: чекбокс, название, описание (+ строка полного режима для hero_chat).
+/// Карточка основной категории. Свёрнутая — обычная карточка сетки 2×4;
+/// раскрытая — на всю ширину, с подкатегориями внутри (сетка 2 колонки).
 #[allow(clippy::too_many_arguments)]
 pub fn category_card(
     ui: &mut egui::Ui,
     width: f32,
     height: f32,
     cat: &Category,
-    checked: bool,
+    checked_any: bool,
     enabled: bool,
-    hero_full: bool,
-    hero_enabled: bool,
+    expanded: bool,
+    subs: &[SubRowInfo<'_>],
     tooltip: &str,
-) -> CardResult {
+) -> CardAction {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), if enabled { Sense::click() } else { Sense::hover() });
     let ctx = ui.ctx().clone();
     let id = resp.id;
     let hovered = enabled && resp.hovered();
     let t_hover = ctx.animate_bool_with_time(id.with("hover"), hovered, 0.12);
-    let t_on = ctx.animate_bool_with_time(id.with("on"), checked, 0.16);
+    let t_on = ctx.animate_bool_with_time(id.with("on"), checked_any, 0.16);
 
-    let bg = lerp(lerp(CARD_BG, CARD_BG_HOVER, t_hover), CARD_BG_ON, t_on);
-    let border = lerp(lerp(CARD_BORDER, CARD_BORDER_HOVER, t_hover), CARD_BORDER_ON, t_on);
+    let bg = lerp(lerp(CARD_BG, CARD_BG_HOVER, t_hover * 0.6), CARD_BG_ON, t_on);
+    let mut border = lerp(lerp(CARD_BORDER, CARD_BORDER_HOVER, t_hover), CARD_BORDER_ON, t_on);
+    if expanded {
+        border = CARD_BORDER_ON;
+    }
     let radius = CornerRadius::same(RADIUS_CARD);
 
-    let box_size = 20.0;
-    let box_rect = Rect::from_min_size(Pos2::new(rect.left() + 16.0, rect.top() + 15.0), Vec2::splat(box_size));
+    let box_rect = Rect::from_min_size(Pos2::new(rect.left() + 16.0, rect.top() + 15.0), Vec2::splat(20.0));
     let text_x = box_rect.right() + 12.0;
-    let max_text_w = (rect.right() - 16.0 - text_x).max(80.0);
+    let has_subs = !subs.is_empty();
+    let chev_size = 28.0;
+    let chev_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - 12.0 - chev_size, box_rect.center().y - chev_size / 2.0),
+        Vec2::splat(chev_size),
+    );
+    let max_text_w = ((if has_subs { chev_rect.left() - 6.0 } else { rect.right() - 16.0 }) - text_x).max(80.0);
 
     let title_color = if !enabled { TEXT_MUTED } else { lerp(TEXT, ACCENT_TEXT, t_hover * 0.5) };
     let desc_color = if enabled { TEXT_DIM } else { TEXT_MUTED };
-    let sub_text = "Отключить всё, включая обычные реплики";
-    let sub_font = font(12.0);
-    let sub_color = if hero_enabled { WARNING } else { TEXT_MUTED };
-
-    let (title_galley, desc_galley, sub_galley) = {
+    let (title_galley, desc_galley) = {
         let painter = ui.painter();
         (
             painter.layout_no_wrap(cat.label.to_string(), medium(14.0), title_color),
             painter.layout(cat.description.to_string(), font(12.0), desc_color, max_text_w),
-            painter.layout_no_wrap(sub_text.to_string(), sub_font.clone(), sub_color),
         )
     };
-
     let desc_pos = Pos2::new(text_x, box_rect.bottom() + 8.0);
-    let desc_h = desc_galley.size().y;
-    let mut sub_rect: Option<Rect> = None;
-    let mut sub_box_rect: Option<Rect> = None;
-    let mut sub_warn_center: Option<Pos2> = None;
-    let mut sub_text_pos: Option<Pos2> = None;
-    if cat.safe_file_pattern.is_some() {
-        let divider_y = desc_pos.y + desc_galley.size().y + 10.0;
-        let sub_box = Rect::from_min_size(Pos2::new(text_x, divider_y + 11.0), Vec2::splat(18.0));
-        let text_pos = Pos2::new(sub_box.right() + 9.0, sub_box.center().y - sub_galley.size().y / 2.0);
-        let warn_center = Pos2::new(text_pos.x + sub_galley.size().x + 14.0, sub_box.center().y);
-        let hit = Rect::from_min_max(
-            Pos2::new(sub_box.left() - 2.0, sub_box.top() - 5.0),
-            Pos2::new(warn_center.x + 12.0, sub_box.bottom() + 5.0),
-        );
-        sub_rect = Some(hit);
-        sub_box_rect = Some(sub_box);
-        sub_warn_center = Some(warn_center);
-        sub_text_pos = Some(text_pos);
-    }
 
-    // Взаимодействие с под-чекбоксом (создаётся после карточки — получает клик первым).
-    let mut sub_hovered = false;
-    let mut hero_toggled = false;
-    if let Some(hit) = sub_rect {
-        let sub_resp = ui.interact(hit, id.with("hero_full"), if hero_enabled { Sense::click() } else { Sense::hover() });
-        sub_hovered = sub_resp.hovered();
-        if sub_resp.clicked() && hero_enabled {
-            hero_toggled = true;
+    // Шеврон раскрытия.
+    let mut expand_clicked = false;
+    let mut chev_hovered = false;
+    let mut chev_anim = 0.0f32;
+    if has_subs {
+        let chev_resp = ui.interact(chev_rect, id.with("chev"), if enabled { Sense::click() } else { Sense::hover() });
+        chev_hovered = enabled && chev_resp.hovered();
+        chev_anim = ctx.animate_bool_with_time(id.with("chev_hov"), chev_hovered, 0.10);
+        if chev_resp.clicked() && enabled {
+            expand_clicked = true;
         }
-        let _ = sub_resp.on_hover_text(cat.warning);
+        let _ = chev_resp.on_hover_text(if expanded { "Свернуть подкатегории" } else { "Показать подкатегории" });
     }
 
-    // Отрисовка карточки.
-    let t_sub_hover = ctx.animate_bool_with_time(id.with("sub_hover"), sub_hovered && hero_enabled, 0.12);
-    let amber_hover = Color32::from_rgb(0xFF, 0xE0, 0x8A);
+    // Фон, шапка, разделитель и шеврон.
     {
         let painter = ui.painter();
         painter.rect(rect, radius, bg, Stroke::new(1.0, border), StrokeKind::Inside);
-        paint_checkbox(painter, box_rect, checked, enabled, 6, hovered, ACCENT, ACCENT_HOVER, ON_ACCENT);
+        paint_checkbox(painter, box_rect, checked_any, enabled, 6, hovered, ACCENT, ACCENT_HOVER, ON_ACCENT);
         painter.galley(
             Pos2::new(text_x, box_rect.center().y - title_galley.size().y / 2.0),
             title_galley,
@@ -341,44 +380,167 @@ pub fn category_card(
         );
         painter.galley(desc_pos, desc_galley, desc_color);
 
-        if let (Some(sub_box), Some(warn_center), Some(text_pos)) = (sub_box_rect, sub_warn_center, sub_text_pos) {
-            let divider_y = desc_pos.y + desc_h + 10.0;
+        if expanded && has_subs {
+            let divider_y = rect.top() + HEADER_H;
             painter.line_segment(
-                [Pos2::new(text_x, divider_y), Pos2::new(rect.right() - 16.0, divider_y)],
+                [Pos2::new(rect.left() + 16.0, divider_y), Pos2::new(rect.right() - 16.0, divider_y)],
                 Stroke::new(1.0, DIVIDER),
             );
-            let active_color = lerp(WARNING, amber_hover, t_sub_hover);
-            if hero_full {
-                let fill = if hero_enabled { active_color } else { Color32::from_rgb(0x33, 0x3B, 0x4A) };
-                painter.rect_filled(sub_box, CornerRadius::same(5), fill);
-                let check = if hero_enabled { ON_ACCENT } else { Color32::from_rgb(0x64, 0x6E, 0x7F) };
-                paint_check(painter, sub_box, check);
-            } else {
-                let border = if !hero_enabled {
-                    Color32::from_rgb(0x2C, 0x34, 0x44)
-                } else {
-                    lerp(Color32::from_rgb(0x46, 0x52, 0x68), active_color, t_sub_hover)
-                };
-                painter.rect_stroke(sub_box, CornerRadius::same(5), Stroke::new(1.6, border), StrokeKind::Inside);
+        }
+
+        if has_subs {
+            if chev_anim > 0.0 {
+                painter.rect_filled(chev_rect, CornerRadius::same(8), with_alpha(Color32::from_rgb(0x26, 0x30, 0x40), chev_anim));
             }
-            let sub_paint_color = if hero_enabled { active_color } else { TEXT_MUTED };
-            let sub_galley_now = painter.layout_no_wrap(sub_text.to_string(), sub_font.clone(), sub_paint_color);
-            painter.galley(text_pos, sub_galley_now, sub_paint_color);
-            let warn_color = with_alpha(if hero_enabled { active_color } else { TEXT_MUTED }, 0.92);
-            painter.text(warn_center, egui::Align2::CENTER_CENTER, "⚠", font(13.5), warn_color);
+            let chev_color = if !enabled { TEXT_MUTED } else { lerp(TEXT_DIM, TEXT, chev_anim) };
+            let c = chev_rect.center();
+            let hw = 4.6;
+            let hh = 2.7;
+            let pts = if expanded {
+                vec![Pos2::new(c.x - hw, c.y + hh), Pos2::new(c.x, c.y - hh), Pos2::new(c.x + hw, c.y + hh)]
+            } else {
+                vec![Pos2::new(c.x - hw, c.y - hh), Pos2::new(c.x, c.y + hh), Pos2::new(c.x + hw, c.y - hh)]
+            };
+            painter.add(egui::Shape::line(pts, Stroke::new(1.8, chev_color)));
         }
     }
 
-    let mut toggled = enabled && resp.clicked();
-    if toggled {
-        if let (Some(hit), Some(pos)) = (sub_rect, ctx.pointer_interact_pos()) {
-            if hit.contains(pos) {
-                toggled = false;
+    // Подкатегории (только в раскрытой карточке).
+    let mut toggled_sub: Option<usize> = None;
+    let mut sub_hovered_any = false;
+    if expanded && has_subs {
+        let gap = 12.0;
+        let cols = 2usize;
+        let col_w = ((rect.width() - 32.0 - gap) / cols as f32).floor().max(120.0);
+        let grid_top = rect.top() + 86.0;
+        for (i, sub) in subs.iter().enumerate() {
+            let row = i / cols;
+            let col = i % cols;
+            let row_rect = Rect::from_min_size(
+                Pos2::new(rect.left() + 16.0 + col as f32 * (col_w + gap), grid_top + row as f32 * (SUB_ROW_H + SUB_ROW_GAP)),
+                Vec2::new(col_w, SUB_ROW_H),
+            );
+            let sub_resp = ui.interact(row_rect, id.with(("sub", i)), if enabled { Sense::click() } else { Sense::hover() });
+            let row_hovered = enabled && sub_resp.hovered();
+            if row_hovered {
+                sub_hovered_any = true;
+            }
+            let t_row = ctx.animate_bool_with_time(id.with(("sub_hov", i)), row_hovered, 0.10);
+            let is_warn = !sub.warning.is_empty();
+            let accent = if is_warn { WARNING } else { ACCENT };
+            let accent_hover = if is_warn { Color32::from_rgb(0xFF, 0xE0, 0x8A) } else { ACCENT_HOVER };
+
+            {
+                let painter = ui.painter();
+                if t_row > 0.0 {
+                    painter.rect_filled(row_rect, CornerRadius::same(8), with_alpha(Color32::from_rgb(0x20, 0x28, 0x38), t_row));
+                }
+                let sub_box = Rect::from_min_size(Pos2::new(row_rect.left() + 8.0, row_rect.center().y - 9.0), Vec2::splat(18.0));
+                paint_checkbox(painter, sub_box, sub.checked, enabled, 5, row_hovered, accent, accent_hover, ON_ACCENT);
+                let label_x = sub_box.right() + 9.0;
+
+                // Правая группа: счётчик, бейдж «новое», предупреждение (справа налево).
+                let count_galley = sub
+                    .count
+                    .map(|n| painter.layout_no_wrap(format_files_count(n), font(11.5), TEXT_MUTED));
+                let badge_galley = if sub.badge_new {
+                    Some(painter.layout_no_wrap("новое".to_string(), medium(10.0), ACCENT_TEXT))
+                } else {
+                    None
+                };
+                let warn_color = if enabled { WARNING } else { TEXT_MUTED };
+                let warn_galley = if is_warn {
+                    Some(painter.layout_no_wrap("⚠".to_string(), font(13.0), warn_color))
+                } else {
+                    None
+                };
+
+                let mut right = row_rect.right() - 10.0;
+                let mut count_pos = None;
+                if let Some(g) = &count_galley {
+                    count_pos = Some(Pos2::new(right - g.size().x, row_rect.center().y - g.size().y / 2.0));
+                    right -= g.size().x + 8.0;
+                }
+                let mut badge_draw = None;
+                if let Some(g) = &badge_galley {
+                    let bw = g.size().x + 14.0;
+                    let bh = 18.0;
+                    let br = Rect::from_min_size(Pos2::new(right - bw, row_rect.center().y - bh / 2.0), Vec2::new(bw, bh));
+                    badge_draw = Some((br, g.clone()));
+                    right = br.left() - 8.0;
+                }
+                let mut warn_pos = None;
+                if let Some(g) = &warn_galley {
+                    warn_pos = Some(Pos2::new(right - g.size().x, row_rect.center().y - g.size().y / 2.0));
+                    right -= g.size().x + 8.0;
+                }
+
+                let label_max_w = (right - label_x).max(60.0);
+                let label_color = if !enabled { TEXT_MUTED } else { lerp(TEXT_SOFT, TEXT, t_row) };
+                let label_galley = painter.layout(sub.label.to_string(), medium(13.0), label_color, label_max_w);
+                painter.galley(
+                    Pos2::new(label_x, row_rect.center().y - label_galley.size().y / 2.0),
+                    label_galley,
+                    label_color,
+                );
+                if let (Some(g), Some(p)) = (count_galley, count_pos) {
+                    painter.galley(p, g, TEXT_MUTED);
+                }
+                if let Some((br, g)) = badge_draw {
+                    painter.rect(
+                        br,
+                        CornerRadius::same(9),
+                        ACCENT_SOFT,
+                        Stroke::new(1.0, ACCENT_BORDER),
+                        StrokeKind::Inside,
+                    );
+                    let pos = Pos2::new(br.center().x - g.size().x / 2.0, br.center().y - g.size().y / 2.0);
+                    painter.galley(pos, g, ACCENT_TEXT);
+                }
+                if let (Some(g), Some(p)) = (warn_galley, warn_pos) {
+                    painter.galley(p, g, warn_color);
+                }
+            }
+
+            if sub_resp.clicked() && enabled {
+                toggled_sub = Some(i);
+                sub_hovered_any = true;
+            }
+            let mut tip = sub.tooltip.to_string();
+            if !sub.warning.is_empty() {
+                if !tip.is_empty() {
+                    tip.push_str("\n\n");
+                }
+                tip.push_str("Внимание: ");
+                tip.push_str(sub.warning);
+            }
+            if !tip.is_empty() {
+                let _ = sub_resp.on_hover_text(tip);
+            }
+            if row_hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
     }
-    if !sub_hovered {
+
+    // Клик по шапке карточки переключает основную категорию; шеврон и подкатегории — отдельно.
+    let mut toggle_main = false;
+    if enabled && resp.clicked() && !expand_clicked && !chev_hovered && !sub_hovered_any {
+        if let Some(pos) = ctx.pointer_interact_pos() {
+            let in_chev = has_subs && chev_rect.contains(pos);
+            let in_subs = expanded && has_subs && pos.y > rect.top() + HEADER_H;
+            if !in_chev && !in_subs {
+                toggle_main = true;
+            }
+        }
+    }
+    if !chev_hovered && !sub_hovered_any && !tooltip.is_empty() {
         let _ = resp.on_hover_text(tooltip);
     }
-    CardResult { toggled, hero_toggled }
+
+    CardAction {
+        toggle_main,
+        toggle_expand: expand_clicked && has_subs,
+        toggled_sub,
+    }
 }

@@ -67,8 +67,9 @@ src/
   main.rs            вход: без аргументов — GUI, с аргументами — CLI
   lib.rs             модули библиотеки
   cli.rs             CLI: resolve, verify-kv3, list, build, apply, restore
-  categories.rs      8 категорий, PathSelector/ChatSelector, тексты UI
-  resolver.rs        ChatCatalog + CategoryResolver: chat_wheel, soundevents, safe/full, пересечения
+  categories.rs      8 основных категорий и их подкатегории (SubDef/AutoDirs, FileFilter), эвристики «нового»
+  resolver.rs        discover(): быстрый список подкатегорий; build_plan(): полный план и раскладка файлов
+                     по подкатегориям; resolve_selection(): выбор пользователя + пересечения
   kv3.rs             ресурсный контейнер Source 2 + бинарный KV3 v1–v5 (LZ4/uncompressed/zstd)
   vdf.rs             парсер KeyValues (VDF) для chat_wheel и libraryfolders.vdf
   vpk/v2.rs          чтение pak01_dir.vpk (VPK v2), find_files_by_pattern (fnmatch-семантика)
@@ -76,12 +77,12 @@ src/
   processor.rs       SoundProcessor: сборка pak02, output_path(), restore(), заглушки
   path_finder.rs     поиск Dota 2 (реестр, libraryfolders.vdf, дефолтные пути)
   folder_picker.rs   нативный выбор папки (IFileOpenDialog, COM, отдельный STA-поток)
-  config.rs          Config: JSON, миграция cat_wheel_sounds/cat_sprays, hero_full
+  config.rs          Config: JSON, get_bool_opt; миграция старых ключей в GUI (cat_* / hero_full → sub_*)
   log.rs             Logger: файл %APPDATA%\DotaSoundSilencer\logs\app.log + подписчик (GUI/CLI)
   gui/
     mod.rs           GuiApp: состояние, события, воркер, раскладка окна
     theme.rs         палитра, шрифты, стили egui, константы геометрии
-    widgets.rs       кастомные виджеты: кнопки, карточка категории, чипы, прогресс, ссылки
+    widgets.rs       кастомные виджеты: кнопки, карточка категории (свёрнутая/раскрытая с подкатегориями), чипы, прогресс, ссылки
     dialogs.rs       модальные окна (сообщения, подтверждение, выбор пути)
 assets/
   app_icon.png/.ico, silence_stub.vsnd_c, transparent_stub.vtex_c
@@ -94,24 +95,36 @@ testdata/            локальные VPK (игнорируются git)
 
 ## 5. Ключевая логика
 
-### Категории и селекторы (`categories.rs`)
+### Категории, подкатегории и селекторы (`categories.rs`)
 
-Порядок `categories()` задаёт сетку 2×4. ID: `dota_plus`, `international`, `community`, `team_fans`
-(вкл.), `hero_chat`, `taunts` (выкл.), `seasonal_events`, `sprays` (вкл.).
-`PathSelector` — fnmatch-паттерн (`**` поддержан), тип заглушки (`sound`/`texture`), исключения
-(префиксы, regex). `ChatSelector` — скрипт, категории из `chat_wheel_categories.txt`, include/exclude regex.
+Порядок `categories()` задаёт сетку 2×4. 8 основных категорий: `dota_plus`, `international`,
+`community`, `team_fans` (вкл.), `hero_chat`, `taunts` (выкл.), `seasonal_events`, `sprays` (вкл.).
+Внутри каждой — подкатегории (`SubGroup::Explicit` / `SubGroup::AutoDirs`); `SubDef`:
+`id`, `label`, `default` (входит в рекомендуемый набор при включении категории), `selectors`,
+`filter` (`None`/`WheelOnly`/`RegularOnly`/`Regex`), `warning`, `tooltip`.
+`PathSelector` — fnmatch-паттерн (`**` поддержан), тип заглушки, исключения (префиксы, regex).
+`ChatSelector` — скрипт, категории из `chat_wheel_categories.txt`, include/exclude regex.
+`seasonal_events` использует `base_selectors` (полный старый набор) + классификацию файлов по
+`FileFilter::Regex` (Crownfall, Dark Carnival, Frostivus, Diretide, Dragon's Blood, 10-летие, прочие).
+`HANDLED_CHAT_CATEGORIES` / `IGNORED_CHAT_CATEGORIES` — известные 27 категорий колеса чата;
+`guess_new_chat_parent` — эвристика для новых.
 
 ### Резолвер (`resolver.rs`)
 
-1. Зависимости: `team_fans` исключает файлы категории `international`.
-2. Скрипты `chat_wheel*.txt` читаются из VPK и парсятся VDF (корень `chat_wheel`).
-3. `soundevents/*.vsndevts_c` читаются из VPK и парсятся как `kv3::parse_resource`:
-   событие → `vsnd_files` (строка или массив) → `compiled_file_path` → `.vsnd_c` в индексе VPK.
-4. Сообщения: `messages` + `hero_messages`; учитываются `categories`/`include_regex`/`exclude_regex`
-   (поиск по `message_id\nevent\nотсортированные файлы`, без учёта регистра).
-5. `hero_chat` safe mode: только basename по `*_wheel_*`; full — все.
-6. Исключения категорий и логирование пересечений (warning + debug-список).
-7. Результат: `Vec<(cat_id, BTreeMap<путь, тип заглушки>)>`.
+1. `discover(reader)` — быстрый список подкатегорий для UI (VPK-лист + `chat_wheel_categories.txt`):
+   явные `SubDef`, авто-папки (`AutoDirs`: `talentcontent/<dir>`, `teamfancontent/<dir>`), новые
+   категории чата (`new_chat_<id>` = «Новое: <id>», default=false) и `soundboard_new`
+   («Прочие звуки саундборда», default=true) при появлении незнакомых подпапок `soundboard/`.
+2. `build_plan(reader, log)` — полный план: собирает `ChatCatalog`, читает скрипты (VDF) и
+   `soundevents/*.vsndevts_c` (бинарный KV3: событие → `vsnd_files` → `compiled_file_path` → `.vsnd_c`),
+   резолвит селекторы, применяет `FileFilter`. Файлы внутри категории раскладываются по
+   подкатегориям **first-match** (подкатегории не пересекаются); авто-новые звуки саундборда
+   (подпапки, не попавшие ни в одну подкатегорию) добавляются в `dota_plus:soundboard_new`.
+   Исключения: `team_fans` минус полный набор `international` (54 файла TI2021).
+3. `resolve_selection(plan, &[(cat, [sub_id])], log)` — объединяет выбранные подкатегории, логирует
+   пересечения между выбранными категориями (warning + debug-список).
+4. `plan_summary(plan)` — метаданные + счётчики для GUI (фоновый поток считает их при старте).
+5. Результат: `Vec<(cat_id, BTreeMap<путь, тип заглушки>)>`.
 
 ### Повторное применение и откат
 
@@ -157,9 +170,11 @@ $vpk = "testdata\pak01\pak01_dir.vpk"
 # все soundevents разбираются
 cargo run -- cli verify-kv3 --vpk $vpk
 
-# сводка резолвера (safe / full)
+# сводка резолвера: по умолчанию все категории с рекомендуемыми подкатегориями (как safe)
 cargo run -- cli resolve --vpk $vpk --json out_safe.json
 cargo run -- cli resolve --vpk $vpk --hero-full --json out_full.json
+# точечный выбор подкатегорий:
+cargo run -- cli resolve --vpk $vpk --select "international:ti2021+ti10" --json out_custom.json
 
 # сборка и откат на песочнице (game/dota — junction на testdata\pak01)
 cmd /c mklink /J testdata\fake_dota\game\dota testdata\pak01
@@ -173,11 +188,20 @@ cargo run -- cli restore --dota testdata\fake_dota
 - safe: `dota_plus` 146, `international` 238, `community` 696, `team_fans` 1960, `hero_chat` 43,
   `taunts` 242, `seasonal_events` 101, `sprays` 1876; уникальных 5186; `pak02_dir.vpk` 8 984 176 байт;
 - full (`--hero-full`): `hero_chat` 1242, уникальных 6381;
+- подкатегории (файлов): dota_plus — soundboard_common 120, wheel 26; international — ti2021 54,
+  ti10 17, ti11 38, ti12 34, ti13_vog 7, ti_legacy 88; community — season_11 214, season_12 221,
+  season_13 243, community_broadcasts 18; team_fans — season_2..13 (200, 100, 130, 203, 92, 185,
+  210, 186, 60, 48, 51, 48), ti_2021 22, ti_2022 192, ti_2023 233; hero_chat — wheel 43,
+  regular 1199; taunts — voice 128, weapons 114; seasonal_events — crownfall 9, dark_carnival 19,
+  frostivus 13, diretide 12, dragonblood 19, anniversary 8, other_events 21; sprays — textures 1875,
+  sound 1. `soundboard_new` на текущем testdata отсутствует (все 86 файлов подпапок покрыты).
+- GUI-выбор по умолчанию (6 категорий, hero_chat/taunts выкл.): 4901 уникальный файл (как у
+  применённого мода v2.3); CLI default = все 8 категорий с рекомендуемыми подкатегориями = 5186.
 - предупреждения: не найдено 2 + 4 события в `chat_wheel.txt` и 23 `teamfandom.ti2021.*`;
   пересечения `dota_plus`/`international` 77, `dota_plus`/`seasonal_events` 21,
   `international`/`community` 18 (в full ещё `hero_chat`/`taunts` 4).
 
-`cargo test` — юнит-тесты `vdf` и `vpk::v2`.
+`cargo test` — юнит-тесты `vdf` (2), `vpk::v2` (2), `categories` (3), `resolver` (2).
 
 ---
 
@@ -189,19 +213,27 @@ cargo run -- cli restore --dota testdata\fake_dota
   (счётчик-чип, «Выбрать все»/«Снять все», сетка 2×4 карточек) → кнопки «ПРИМЕНИТЬ МОД» /
   «Восстановить всё» → статус-строка (точка, статус, прогресс, «Журнал ▾») → сворачиваемый журнал →
   подвал со ссылками.
-- Карточка категории (`widgets::category_card`) целиком кликабельна; у `hero_chat` есть
-  под-чекбокс «Отключить всё, включая обычные реплики» (амбер, доступен при включённой категории).
-  Состояния: hover/checked анимируются (`animate_bool_with_time`), checked-карточка подсвечивается
-  синей рамкой и тоном фона. Тултипы — описание + предупреждение категории.
+- Карточка категории (`widgets::category_card`): свёрнутая — обычная карточка сетки 2×4 (клик по
+  ней переключает рекомендуемый набор подкатегорий / снимает все); шеврон `▾` справа раскрывает
+  карточку **на всю ширину** с сеткой подкатегорий 2 колонки (одна раскрытая за раз; при нечётном
+  индексе раскрытой карточки перед ней остаётся одна карточка в ряду — как в CSS grid).
+  Чекбокс основной категории отражает «выбрана хотя бы одна подкатегория»; клик по нему при
+  выключенной категории включает подкатегории с `default=true` (у `hero_chat` — только безопасные
+  «Специальные реплики колеса»), при включённой — снимает все. Строка подкатегории: чекбокс +
+  название + счётчик файлов + бейдж «новое» (авто) / `⚠` (полный режим героев, амбер).
+  Счётчики приходят из фонового `build_plan` (событие `Plan`, `Event::Plan`), до этого — без цифр.
+  Состояния hover/checked анимируются, checked-карточка — синяя рамка и тон фона.
 - Дизайн-система: палитра и геометрия в `gui/theme.rs` (радиусы: панель 16, карточка 12, поле 10,
   кнопка 11; вертикальный шаг 12, боковые поля 24). Новые элементы делать только из палитры и
   виджетов `gui/widgets.rs`, не тащить дефолтные контролы egui.
 - `style.interaction.selectable_labels = false` — текст в лейблах не выделяется мышью (иначе синие
   блоки выделения на баннере/подписях). Текстовые поля ввода (`TextEdit`) это не затрагивает.
-- Тяжёлая работа — в `std::thread`, события (`Log`, `Progress`, `Finished`) идут через `mpsc`-канал;
-  прогресс шлётся не чаще, чем раз в 16 файлов.
+- Тяжёлая работа — в `std::thread`, события (`Log`, `Progress`, `Finished`, `Plan`) идут через
+  `mpsc`-канал; прогресс шлётся не чаще, чем раз в 16 файлов. Потоки нумеруются `plan_generation`,
+  чтобы устаревший `Plan` после смены пути игнорировался.
 - Иконка окна и ресурс exe — из `assets/app_icon.png/.ico`.
-- Отладочный снимок: `SILENCER_SCREENSHOT=<путь.png>` (+ `SILENCER_SCREENSHOT_DELAY=<кадры>`).
+- Отладочные снимки: `SILENCER_SCREENSHOT=<путь.png>` (+ `SILENCER_SCREENSHOT_DELAY=<кадры>`);
+  `SILENCER_EXPANDED=<category_id>` — сразу раскрыть карточку категории для проверки дизайна.
 - Диалоги — `egui::Modal` (`gui/dialogs.rs`): сообщения/подтверждения, выбор пути с валидацией.
   «Обзор…» вызывает `folder_picker::pick_folder` (IFileOpenDialog в отдельном STA-потоке).
 
@@ -214,9 +246,13 @@ cargo run -- cli restore --dota testdata\fake_dota
 | `config.json` | `<папка exe>\DotaSoundSilencer\config.json`; если папка недоступна для записи — `%APPDATA%\DotaSoundSilencer\config.json` |
 | `app.log` | `%APPDATA%\DotaSoundSilencer\logs\app.log` |
 
-Ключи: `dota_path`, `cat_<id>` для 8 категорий, `hero_full`. Миграция: `cat_wheel_sounds` → пять
-звуковых категорий (`cat_dota_plus`, `cat_international`, `cat_community`, `cat_team_fans`,
-`cat_seasonal_events`), `cat_sprays` → `cat_sprays`; `hero_full` по умолчанию false.
+Ключи: `dota_path` и `sub_<категория>_<подкатегория>` (bool) для каждого раздела. Миграция в GUI
+(`init_subs`): если для категории ещё нет `sub_*`-ключей, берётся старый `cat_<id>` (или
+`category.default`); для `hero_chat` — `cat_hero_chat` + `hero_full` (`hero_full=true` включает
+подкатегорию `regular`); `cat_wheel_sounds`/`cat_sprays` из ещё более старых версий читаются как
+`cat_<id>` через `Config::get_bool_opt` при первом запуске. Если у категории уже есть `sub_*`-ключи,
+новый (авто) раздел при активной категории получает свой `default`, при выключенной — false;
+явно сохранённый ключ всегда приоритетнее. `hero_full` и `cat_<id>` больше не пишутся.
 
 ---
 
@@ -230,7 +266,16 @@ cargo run -- cli restore --dota testdata\fake_dota
    наш парсер умеет все типы 1–27.
 5. `PathSelector` без `**`: `fnmatch`-семантика (регистр не важен, `*` матчит `/`).
 6. `ChatSelector` без `categories` и `include_regex` выбирает все сообщения скрипта, прошедшие
-   `exclude_regex` (так работает `dota_plus`).
+   `exclude_regex` (так работает подкатегория `dota_plus:wheel`).
+6a. Подкатегории одной категории не пересекаются (first-match). Не добавлять в ранние подкатегории
+   широкие пути, которых не было в старом наборе категории (например, целые `sounds/vo/event_*`):
+   это заглушит лишние файлы и сломает паритет с `oldproject`-эталоном — для событий используется
+   классификация по regex внутри старого пула (`base_selectors`).
+6b. «Новое»: незнакомые категории из `chat_wheel_categories.txt` → `new_chat_<id>` (default=false,
+   родитель по `guess_new_chat_parent`); незнакомые подпапки `soundboard/` → `dota_plus:soundboard_new`
+   (default=true); новые папки сезонов/команд и спреи подхватываются структурно. Не расширять
+   авто-эвристики на произвольные пути без проверки на текущем `testdata` (иначе появятся ложные
+   «новые» разделы).
 7. После обновлений Dota 2 мод нужно применять заново — по дизайну.
 8. Release-сборка без консоли (`windows_subsystem = "windows"`); CLI-вывод смотреть из debug или через
    перенаправление в пайп.
@@ -247,5 +292,7 @@ cargo run -- cli restore --dota testdata\fake_dota
 - Для изменений резолвера/категорий — `verify-kv3` + `resolve` (safe и full) на `testdata`, сверка
   количеств из §6; для изменений VPK-записи — `apply` на песочнице и проверка `pak02_dir.vpk`
   (список и содержимое можно проверить `oldproject\tools\vrf\vrf_cli.exe --vpk_list`).
-- Для изменений GUI — снимок окна через `SILENCER_SCREENSHOT` и визуальная проверка.
+- Для изменений GUI — снимок окна через `SILENCER_SCREENSHOT` (+ `SILENCER_EXPANDED=<cat>`) и
+  визуальная проверка; для новых подкатегорий — сверка счётчиков из §6 (через `resolve --json` и
+  вывод `cli`).
 - Обновить этот файл/README при изменении поведения или структуры.

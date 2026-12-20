@@ -1,8 +1,8 @@
-//! Сборка pak02_dir.vpk — порт `src/core/processor.py`.
+//! Сборка pak02_dir.vpk — порт `src/core/processor.py` (Python-версии).
 
-use crate::categories::{category_by_id, categories as all_categories};
+use crate::categories::categories as all_categories;
 use crate::log::Logger;
-use crate::resolver::CategoryResolver;
+use crate::resolver;
 use crate::vpk::v1::write_vpk_v1;
 use crate::vpk::v2::VpkReader;
 use std::collections::BTreeMap;
@@ -48,16 +48,15 @@ pub fn restore(dota_path: &Path, lang_code: &str, log: &Logger) -> Result<bool, 
     Ok(true)
 }
 
-/// Основная сборка по уже известному пути к `pak01_dir.vpk` и пути результата.
+/// Основная сборка по уже известному пути к `pak01_dir.vpk`, пути результата и выбору подкатегорий.
 pub fn build_pack(
     vpk_path: &Path,
     output_vpk: &Path,
-    selected_ids: &[String],
-    hero_full: bool,
+    selection: &[(String, Vec<String>)],
     on_progress: &mut dyn FnMut(usize, usize),
     log: &Logger,
 ) -> bool {
-    match build_pack_inner(vpk_path, output_vpk, selected_ids, hero_full, on_progress, log) {
+    match build_pack_inner(vpk_path, output_vpk, selection, on_progress, log) {
         Ok(ok) => ok,
         Err(err) => {
             log.error(format!("Критическая ошибка: {err}"));
@@ -69,8 +68,7 @@ pub fn build_pack(
 fn build_pack_inner(
     vpk_path: &Path,
     output_vpk: &Path,
-    selected_ids: &[String],
-    hero_full: bool,
+    selection: &[(String, Vec<String>)],
     on_progress: &mut dyn FnMut(usize, usize),
     log: &Logger,
 ) -> Result<bool, String> {
@@ -79,27 +77,26 @@ fn build_pack_inner(
         log.error(format!("VPK не найден: {}", vpk_path.display()));
         return Ok(false);
     }
-    if selected_ids.is_empty() {
+    if selection.is_empty() {
         log.warning("Не выбрано ни одной категории.");
         return Ok(false);
     }
 
     let reader = VpkReader::open(vpk_path)?;
-    let resolver = CategoryResolver::new(&reader, log);
-    let resolved = resolver.resolve(&all_categories(), selected_ids, hero_full)?;
+    let plan = resolver::build_plan(&reader, log)?;
+    let resolved = resolver::resolve_selection(&plan, selection, log)?;
 
+    let cats = all_categories();
     let mut files_to_replace: BTreeMap<String, String> = BTreeMap::new();
-    for cat_id in selected_ids {
-        let category_files = resolved
-            .iter()
-            .find(|(id, _)| id == cat_id)
-            .map(|(_, files)| files)
-            .cloned()
-            .unwrap_or_default();
-        let label = category_by_id(&all_categories(), cat_id).map(|c| c.label).unwrap_or(cat_id.as_str());
-        log.info(format!("{label}: {} файлов", category_files.len()));
-        for (file_path, stub_name) in category_files {
-            files_to_replace.entry(file_path).or_insert(stub_name);
+    for (cat_id, files) in &resolved {
+        let label = plan
+            .category(cat_id)
+            .map(|c| c.label.clone())
+            .or_else(|| cats.iter().find(|c| c.id == cat_id).map(|c| c.label.to_string()))
+            .unwrap_or_else(|| cat_id.clone());
+        log.info(format!("{label}: {} файлов", files.len()));
+        for (file_path, stub_name) in files {
+            files_to_replace.entry(file_path.clone()).or_insert_with(|| stub_name.clone());
         }
     }
 
@@ -133,8 +130,7 @@ fn build_pack_inner(
         if number % 100 == 0 || number == 1 {
             log.progress(format!("Добавление {number}/{total}: {file_path}"));
         }
-        let data = stub_bytes(stub_name)
-            .ok_or_else(|| format!("Неизвестный тип заглушки: {stub_name}"))?;
+        let data = stub_bytes(stub_name).ok_or_else(|| format!("Неизвестный тип заглушки: {stub_name}"))?;
         pack_files.push((file_path.clone(), data.to_vec()));
     }
 
@@ -158,11 +154,10 @@ fn build_pack_inner(
     Ok(true)
 }
 
-/// Аналог `SoundProcessor.process_categories`.
+/// Аналог `SoundProcessor.process_categories`: путь к игре + выбранные подкатегории.
 pub fn process_categories(
     dota_path: &Path,
-    categories: &[String],
-    hero_full: bool,
+    selection: &[(String, Vec<String>)],
     output_override: Option<&Path>,
     on_progress: &mut dyn FnMut(usize, usize),
     log: &Logger,
@@ -173,5 +168,5 @@ pub fn process_categories(
     let output_vpk = output_override
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| output_path(dota_path, LANG_CODE));
-    build_pack(&vpk_path, &output_vpk, categories, hero_full, on_progress, log)
+    build_pack(&vpk_path, &output_vpk, selection, on_progress, log)
 }

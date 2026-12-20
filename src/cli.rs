@@ -4,26 +4,29 @@ use crate::categories::categories as all_categories;
 use crate::kv3;
 use crate::log::{Level, Logger};
 use crate::processor;
-use crate::resolver::CategoryResolver;
+use crate::resolver::{self, SubMeta};
 use crate::vpk::v2::VpkReader;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub fn usage() -> &'static str {
-    "Dota 2 Silencer — единый исполняемый файл (Rust)\n\
+    "Dota 2 Silencer — единый исполняемый файл\n\
 \n\
 Использование:\n\
   DotaSoundSilencer.exe                     запуск GUI\n\
   DotaSoundSilencer.exe cli <команда> ...   CLI-режим\n\
 \n\
 Команды CLI:\n\
-  resolve --vpk <pak01_dir.vpk> [--hero-full] [--categories a,b] [--json <file>]\n\
+  resolve --vpk <pak01_dir.vpk> [--hero-full] [--all-subs] [--categories a,b] [--select <spec>] [--json <file>]\n\
   verify-kv3 --vpk <pak01_dir.vpk>\n\
   list --vpk <pak01_dir.vpk> [--pattern <шаблон>] [--limit <N>]\n\
-  build --vpk <pak01_dir.vpk> --out <pak02_dir.vpk> [--categories a,b] [--hero-full]\n\
-  apply --dota <папка Dota 2> [--categories a,b] [--hero-full]\n\
-  restore --dota <папка Dota 2>\n"
+  build --vpk <pak01_dir.vpk> --out <pak02_dir.vpk> [--hero-full] [--all-subs] [--categories a,b] [--select <spec>]\n\
+  apply --dota <папка Dota 2> [--hero-full] [--all-subs] [--categories a,b] [--select <spec>]\n\
+  restore --dota <папка Dota 2>\n\
+\n\
+  --select <spec>: например \"dota_plus:soundboard_common,hero_chat:regular\"\n\
+                   (категория без :sub — берутся подкатегории по умолчанию)\n"
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -115,10 +118,63 @@ impl Args {
     }
 }
 
-fn selected_categories(args: &Args) -> Result<Vec<String>, String> {
-    let all: Vec<String> = all_categories().iter().map(|c| c.id.to_string()).collect();
-    match args.get("--categories") {
-        None => Ok(all),
+fn default_sub_ids(metas: &[SubMeta]) -> Vec<String> {
+    metas.iter().filter(|m| m.default).map(|m| m.id.clone()).collect()
+}
+
+/// Строит выбор подкатегорий: `(category_id, [sub_id])`.
+fn build_selection(args: &Args, metas: &[(String, Vec<SubMeta>)]) -> Result<Vec<(String, Vec<String>)>, String> {
+    let all_cats = all_categories();
+    let known_ids: Vec<&str> = all_cats.iter().map(|c| c.id).collect();
+    let metas_for = |cat_id: &str| -> Vec<SubMeta> {
+        metas
+            .iter()
+            .find(|(c, _)| c == cat_id)
+            .map(|(_, m)| m.clone())
+            .unwrap_or_default()
+    };
+
+    if let Some(spec) = args.get("--select") {
+        let mut sel: Vec<(String, Vec<String>)> = Vec::new();
+        for part in spec.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (cat_id, subs_part) = match part.split_once(':') {
+                Some((c, s)) => (c.trim(), Some(s.trim())),
+                None => (part, None),
+            };
+            if !known_ids.contains(&cat_id) {
+                return Err(format!("неизвестная категория: {cat_id}"));
+            }
+            let cat_metas = metas_for(cat_id);
+            let sub_ids: Vec<String> = match subs_part {
+                Some(sp) if !sp.is_empty() => {
+                    let mut v: Vec<String> = Vec::new();
+                    for s in sp.split('+') {
+                        let s = s.trim();
+                        if s.is_empty() {
+                            continue;
+                        }
+                        if !cat_metas.iter().any(|m| m.id == s) {
+                            return Err(format!("неизвестная подкатегория {cat_id}:{s}"));
+                        }
+                        if !v.iter().any(|x| x == s) {
+                            v.push(s.to_string());
+                        }
+                    }
+                    v
+                }
+                _ => default_sub_ids(&cat_metas),
+            };
+            sel.push((cat_id.to_string(), sub_ids));
+        }
+        return Ok(sel);
+    }
+
+    let cat_ids: Vec<String> = match args.get("--categories") {
+        None => known_ids.iter().map(|s| s.to_string()).collect(),
         Some(list) => {
             let ids: Vec<String> = list
                 .split(',')
@@ -126,24 +182,41 @@ fn selected_categories(args: &Args) -> Result<Vec<String>, String> {
                 .filter(|s| !s.is_empty())
                 .collect();
             for id in &ids {
-                if !all.contains(id) {
+                if !known_ids.contains(&id.as_str()) {
                     return Err(format!("неизвестная категория: {id}"));
                 }
             }
-            Ok(ids)
+            ids
         }
+    };
+    let all_subs = args.has("--all-subs");
+    let hero_full = args.has("--hero-full");
+    let mut sel: Vec<(String, Vec<String>)> = Vec::new();
+    for cid in cat_ids {
+        let cat_metas = metas_for(&cid);
+        let mut subs: Vec<String> = if all_subs {
+            cat_metas.iter().map(|m| m.id.clone()).collect()
+        } else {
+            default_sub_ids(&cat_metas)
+        };
+        if hero_full && cid == "hero_chat" && !subs.iter().any(|s| s == "regular") {
+            subs.push("regular".to_string());
+        }
+        sel.push((cid, subs));
     }
+    Ok(sel)
 }
 
 fn cmd_resolve(args: &[String]) -> Result<i32, String> {
-    let a = parse_args(args, &["--vpk", "--categories", "--json"])?;
+    let a = parse_args(args, &["--vpk", "--categories", "--json", "--select"])?;
     let vpk = PathBuf::from(a.require("--vpk")?);
-    let hero_full = a.has("--hero-full");
-    let ids = selected_categories(&a)?;
     let log = cli_logger();
     let reader = VpkReader::open(&vpk)?;
     log.info(format!("[OK] Загружено {} файлов из VPK", reader.files().len()));
-    let resolved = CategoryResolver::new(&reader, &log).resolve(&all_categories(), &ids, hero_full)?;
+    let metas = resolver::discover(&reader);
+    let selection = build_selection(&a, &metas)?;
+    let plan = resolver::build_plan(&reader, &log)?;
+    let resolved = resolver::resolve_selection(&plan, &selection, &log)?;
 
     let mut out = Map::new();
     for (id, files) in &resolved {
@@ -234,38 +307,41 @@ fn cmd_list(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn cmd_build(args: &[String]) -> Result<i32, String> {
-    let a = parse_args(args, &["--vpk", "--out", "--categories"])?;
-    let vpk = PathBuf::from(a.require("--vpk")?);
-    let out = PathBuf::from(a.require("--out")?);
-    let ids = selected_categories(&a)?;
-    let hero_full = a.has("--hero-full");
-    let log = cli_logger();
+fn progress_reporter() -> impl FnMut(usize, usize) {
     let mut last_reported = 0usize;
-    let mut on_progress = |cur: usize, total: usize| {
+    move |cur: usize, total: usize| {
         if cur == total || cur == 1 || cur >= last_reported + 500 {
             eprintln!("упаковка: {cur}/{total}");
             last_reported = cur;
         }
-    };
-    let ok = processor::build_pack(&vpk, &out, &ids, hero_full, &mut on_progress, &log);
+    }
+}
+
+fn cmd_build(args: &[String]) -> Result<i32, String> {
+    let a = parse_args(args, &["--vpk", "--out", "--categories", "--select"])?;
+    let vpk = PathBuf::from(a.require("--vpk")?);
+    let out = PathBuf::from(a.require("--out")?);
+    let reader = VpkReader::open(&vpk)?;
+    let metas = resolver::discover(&reader);
+    drop(reader);
+    let selection = build_selection(&a, &metas)?;
+    let log = cli_logger();
+    let mut on_progress = progress_reporter();
+    let ok = processor::build_pack(&vpk, &out, &selection, &mut on_progress, &log);
     Ok(if ok { 0 } else { 1 })
 }
 
 fn cmd_apply(args: &[String]) -> Result<i32, String> {
-    let a = parse_args(args, &["--dota", "--categories"])?;
+    let a = parse_args(args, &["--dota", "--categories", "--select"])?;
     let dota = PathBuf::from(a.require("--dota")?);
-    let ids = selected_categories(&a)?;
-    let hero_full = a.has("--hero-full");
+    let vpk = dota.join("game").join("dota").join("pak01_dir.vpk");
+    let reader = VpkReader::open(&vpk)?;
+    let metas = resolver::discover(&reader);
+    drop(reader);
+    let selection = build_selection(&a, &metas)?;
     let log = cli_logger();
-    let mut last_reported = 0usize;
-    let mut on_progress = |cur: usize, total: usize| {
-        if cur == total || cur == 1 || cur >= last_reported + 500 {
-            eprintln!("упаковка: {cur}/{total}");
-            last_reported = cur;
-        }
-    };
-    let ok = processor::process_categories(&dota, &ids, hero_full, None, &mut on_progress, &log);
+    let mut on_progress = progress_reporter();
+    let ok = processor::process_categories(&dota, &selection, None, &mut on_progress, &log);
     Ok(if ok { 0 } else { 1 })
 }
 
@@ -276,6 +352,3 @@ fn cmd_restore(args: &[String]) -> Result<i32, String> {
     let removed = processor::restore(&dota, processor::LANG_CODE, &log)?;
     Ok(if removed { 0 } else { 3 })
 }
-
-#[allow(dead_code)]
-fn _unused(_: &Path) {}

@@ -105,6 +105,11 @@ impl Config {
         }
     }
 
+    /// Значение-флаг, если ключ присутствует в конфиге.
+    pub fn get_bool_opt(&self, key: &str) -> Option<bool> {
+        self.data.get(key).map(truthy)
+    }
+
     pub fn get_str(&self, key: &str) -> Option<String> {
         match self.data.get(key) {
             Some(Value::String(s)) => Some(s.clone()),

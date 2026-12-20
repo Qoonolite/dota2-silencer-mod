@@ -1,17 +1,22 @@
-//! Резолвер категорий — порт `src/core/category_resolver.py`.
-//! Отличие от Python: вместо извлечения декомпилированных скриптов через vrf_cli
-//! скрипты читаются напрямую из VPK, а `soundevents/*.vsndevts_c` парсятся как бинарный KV3.
+//! Резолвер категорий и подкатегорий.
+//!
+//! Скрипты `chat_wheel*.txt` читаются из VPK и парсятся VDF, `soundevents/*.vsndevts_c` —
+//! как бинарный KV3. Внутри основной категории файлы раскладываются по подкатегориям
+//! (first-match), поэтому подкатегории не пересекаются между собой.
 
-use crate::categories::{Category, ChatSelector, Selector, StubKind};
+use crate::categories::{
+    categories, guess_new_chat_parent, is_known_chat_category, ChatSelector, FileFilter, Selector, SubDef, SubGroup,
+    EVENT_PATTERN, TI_PATTERN,
+};
 use crate::kv3;
 use crate::log::Logger;
 use crate::vdf;
-use crate::vpk::v2::VpkReader;
-use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use crate::vpk::v2::{compile_fnmatch, VpkReader};
+use regex::{Regex, RegexBuilder};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
 
-/// Путь к скомпилированному звуковому файлу из пути внутри soundevents:
-/// `sounds/foo/bar.vsnd` -> `sounds/foo/bar.vsnd_c` (нижний регистр).
+/// Путь к скомпилированному звуковому файлу из пути внутри soundevents.
 pub fn compiled_file_path(path: &str) -> String {
     let mut normalized = path.replace('\\', "/");
     normalized = normalized.trim_start_matches('/').to_string();
@@ -24,7 +29,6 @@ pub fn compiled_file_path(path: &str) -> String {
     format!("{normalized}.vsnd_c").to_lowercase()
 }
 
-/// Извлекает пути `vsnd_files` из объекта события (строка или массив строк).
 fn event_audio_paths(event: &kv3::Value) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(v) = event.get("vsnd_files") {
@@ -43,6 +47,22 @@ fn event_audio_paths(event: &kv3::Value) -> Vec<String> {
     out
 }
 
+fn merge_into(dst: &mut BTreeMap<String, String>, src: BTreeMap<String, String>) {
+    for (k, v) in src {
+        dst.entry(k).or_insert(v);
+    }
+}
+
+fn push_or_replace(entries: &mut Vec<(String, vdf::VdfValue)>, key: String, value: vdf::VdfValue) {
+    if let Some(existing) = entries.iter_mut().find(|(k, _)| *k == key) {
+        existing.1 = value;
+    } else {
+        entries.push((key, value));
+    }
+}
+
+// ==================== ChatCatalog ====================
+
 pub struct ChatCatalog<'a> {
     scripts: HashMap<String, vdf::VdfValue>,
     file_lookup: &'a HashMap<String, String>,
@@ -53,11 +73,7 @@ pub struct ChatCatalog<'a> {
 }
 
 impl<'a> ChatCatalog<'a> {
-    fn new(
-        scripts: HashMap<String, vdf::VdfValue>,
-        file_lookup: &'a HashMap<String, String>,
-        log: &'a Logger,
-    ) -> Self {
+    fn new(scripts: HashMap<String, vdf::VdfValue>, file_lookup: &'a HashMap<String, String>, log: &'a Logger) -> Self {
         ChatCatalog {
             scripts,
             file_lookup,
@@ -99,12 +115,7 @@ impl<'a> ChatCatalog<'a> {
         Ok(messages)
     }
 
-    /// Аналог `build_event_index`, но по бинарным KV3 из VPK.
-    pub fn build_event_index(
-        &mut self,
-        selectors: &[ChatSelector],
-        reader: &VpkReader,
-    ) -> Result<(), String> {
+    pub fn build_event_index(&mut self, selectors: &[ChatSelector], reader: &VpkReader) -> Result<(), String> {
         let mut target_events: HashSet<String> = HashSet::new();
         for selector in selectors {
             let messages = self.messages(&selector.script)?;
@@ -137,8 +148,7 @@ impl<'a> ChatCatalog<'a> {
         let mut event_files: HashMap<String, HashSet<String>> = HashMap::new();
         for path in &soundevent_paths {
             let raw = reader.read_file(path)?;
-            let root = kv3::parse_resource(&raw)
-                .map_err(|e| format!("Ошибка разбора soundevents {path}: {e}"))?;
+            let root = kv3::parse_resource(&raw).map_err(|e| format!("Ошибка разбора soundevents {path}: {e}"))?;
             let Some(entries) = root.as_object() else {
                 continue;
             };
@@ -194,7 +204,7 @@ impl<'a> ChatCatalog<'a> {
 
         let include_re = match &selector.include_regex {
             Some(p) => Some(
-                regex::RegexBuilder::new(p)
+                RegexBuilder::new(p)
                     .case_insensitive(true)
                     .build()
                     .map_err(|e| format!("Ошибка include-regex: {e}"))?,
@@ -203,7 +213,7 @@ impl<'a> ChatCatalog<'a> {
         };
         let exclude_re = match &selector.exclude_regex {
             Some(p) => Some(
-                regex::RegexBuilder::new(p)
+                RegexBuilder::new(p)
                     .case_insensitive(true)
                     .build()
                     .map_err(|e| format!("Ошибка exclude-regex: {e}"))?,
@@ -277,276 +287,626 @@ impl<'a> ChatCatalog<'a> {
     }
 }
 
-fn push_or_replace(entries: &mut Vec<(String, vdf::VdfValue)>, key: String, value: vdf::VdfValue) {
-    if let Some(existing) = entries.iter_mut().find(|(k, _)| *k == key) {
-        existing.1 = value;
-    } else {
-        entries.push((key, value));
+// ==================== Метаданные и план ====================
+
+#[derive(Debug, Clone)]
+pub struct SubMeta {
+    pub id: String,
+    pub label: String,
+    pub default: bool,
+    pub auto_new: bool,
+    pub warning: String,
+    pub tooltip: String,
+}
+
+impl SubMeta {
+    fn from_def(def: &SubDef) -> Self {
+        SubMeta {
+            id: def.id.to_string(),
+            label: def.label.to_string(),
+            default: def.default,
+            auto_new: false,
+            warning: def.warning.to_string(),
+            tooltip: def.tooltip.to_string(),
+        }
     }
 }
 
-pub struct CategoryResolver<'a> {
-    reader: &'a VpkReader,
-    log: &'a Logger,
-    file_lookup: HashMap<String, String>,
+#[derive(Debug, Clone)]
+pub struct ResolvedSub {
+    pub meta: SubMeta,
+    pub files: BTreeMap<String, String>,
 }
 
-impl<'a> CategoryResolver<'a> {
-    pub fn new(reader: &'a VpkReader, log: &'a Logger) -> Self {
-        let file_lookup = reader
-            .files()
-            .iter()
-            .map(|p| (p.to_lowercase(), p.clone()))
-            .collect();
-        CategoryResolver {
-            reader,
-            log,
-            file_lookup,
+#[derive(Debug, Clone)]
+pub struct ResolvedCategory {
+    pub id: String,
+    pub label: String,
+    pub subs: Vec<ResolvedSub>,
+}
+
+impl ResolvedCategory {
+    pub fn full_files(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for sub in &self.subs {
+            out.extend(sub.files.keys().cloned());
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    pub categories: Vec<ResolvedCategory>,
+}
+
+impl Plan {
+    pub fn category(&self, id: &str) -> Option<&ResolvedCategory> {
+        self.categories.iter().find(|c| c.id == id)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SubSummary {
+    pub id: String,
+    pub label: String,
+    pub default: bool,
+    pub auto_new: bool,
+    pub warning: String,
+    pub tooltip: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CategorySummary {
+    pub id: String,
+    pub subs: Vec<SubSummary>,
+}
+
+pub fn plan_summary(plan: &Plan) -> Vec<CategorySummary> {
+    plan.categories
+        .iter()
+        .map(|c| CategorySummary {
+            id: c.id.clone(),
+            subs: c
+                .subs
+                .iter()
+                .map(|s| SubSummary {
+                    id: s.meta.id.clone(),
+                    label: s.meta.label.clone(),
+                    default: s.meta.default,
+                    auto_new: s.meta.auto_new,
+                    warning: s.meta.warning.clone(),
+                    tooltip: s.meta.tooltip.clone(),
+                    count: s.files.len(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn new_chat_meta(id: &str) -> SubMeta {
+    SubMeta {
+        id: format!("new_chat_{id}"),
+        label: format!("Новое: {id}"),
+        default: false,
+        auto_new: true,
+        warning: String::new(),
+        tooltip: "Новая категория колеса чата из обновления игры. По умолчанию выключена.".to_string(),
+    }
+}
+
+fn soundboard_new_meta() -> SubMeta {
+    SubMeta {
+        id: "soundboard_new".to_string(),
+        label: "Прочие звуки саундборда".to_string(),
+        default: true,
+        auto_new: true,
+        warning: String::new(),
+        tooltip: "Новые звуки саундборда из обновления игры, не подошедшие под известные категории.".to_string(),
+    }
+}
+
+fn dirs_under(files: &[String], prefix: &str) -> BTreeSet<String> {
+    let pfx = format!("{}/", prefix.to_lowercase());
+    let mut out = BTreeSet::new();
+    for p in files {
+        let lower = p.to_lowercase();
+        if let Some(rest) = lower.strip_prefix(&pfx) {
+            if let Some(idx) = rest.find('/') {
+                out.insert(rest[..idx].to_string());
+            }
         }
     }
+    out
+}
 
-    /// Возвращает категории в порядке `selected_ids`; внутри — отсортированные пути -> тип заглушки.
-    pub fn resolve(
-        &self,
-        all_categories: &[Category],
-        selected_ids: &[String],
-        hero_full: bool,
-    ) -> Result<Vec<(String, std::collections::BTreeMap<String, String>)>, String> {
-        let find_category = |id: &str| -> Option<&Category> { all_categories.iter().find(|c| c.id == id) };
-        let unknown: Vec<&String> = selected_ids.iter().filter(|id| find_category(id).is_none()).collect();
-        if !unknown.is_empty() {
-            return Err(format!(
-                "Неизвестные категории: {}",
-                unknown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
-            ));
-        }
+fn auto_dir_sort_key(dir: &str) -> (u8, u32, String) {
+    if let Some(num) = dir.strip_prefix("season_").and_then(|s| s.parse::<u32>().ok()) {
+        return (0, num, String::new());
+    }
+    if let Some(num) = dir.strip_prefix("ti_").and_then(|s| s.parse::<u32>().ok()) {
+        return (1, num, String::new());
+    }
+    (2, 0, dir.to_string())
+}
 
-        let mut required_ids: Vec<String> = Vec::new();
-        for id in selected_ids {
-            if !required_ids.contains(id) {
-                required_ids.push(id.clone());
-            }
-        }
-        let base_len = required_ids.len();
-        for i in 0..base_len {
-            let cat_id = required_ids[i].clone();
-            let category = find_category(&cat_id).unwrap();
-            for dep in &category.exclude_categories {
-                if !required_ids.iter().any(|r| r == dep) {
-                    required_ids.push(dep.to_string());
+fn auto_dir_label(dir: &str) -> String {
+    if let Some(num) = dir.strip_prefix("season_").and_then(|s| s.parse::<u32>().ok()) {
+        return format!("Сезон {num}");
+    }
+    if let Some(num) = dir.strip_prefix("ti_").and_then(|s| s.parse::<u32>().ok()) {
+        return format!("TI {num}");
+    }
+    dir.to_string()
+}
+
+fn load_chat_categories(reader: &VpkReader) -> Option<vdf::VdfValue> {
+    let raw = reader.read_file("scripts/chat_wheel_categories.txt").ok()?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let parsed = vdf::parse(&text).ok()?;
+    let root = match parsed.get("chat_wheel") {
+        Some(inner) => inner.clone(),
+        None => parsed,
+    };
+    root.get("categories").cloned()
+}
+
+fn unknown_chat_ids(reader: &VpkReader) -> Vec<String> {
+    let Some(cats) = load_chat_categories(reader) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = cats
+        .entries()
+        .iter()
+        .map(|(k, _)| k.clone())
+        .filter(|k| !is_known_chat_category(k))
+        .collect();
+    out.sort();
+    out
+}
+
+fn soundboard_unknown_dirs(reader: &VpkReader) -> Vec<String> {
+    let re = RegexBuilder::new(&format!("{TI_PATTERN}|{EVENT_PATTERN}"))
+        .case_insensitive(true)
+        .build()
+        .expect("regex");
+    dirs_under(reader.files(), "sounds/misc/soundboard")
+        .into_iter()
+        .filter(|d| !re.is_match(d))
+        .collect()
+}
+
+/// Быстрое обнаружение подкатегорий (без разбора soundevents) — для отрисовки UI.
+/// Возвращает список `(category_id, [SubMeta])` в порядке `categories()`.
+pub fn discover(reader: &VpkReader) -> Vec<(String, Vec<SubMeta>)> {
+    let cats = categories();
+    let unknown = unknown_chat_ids(reader);
+    let sb_unknown = soundboard_unknown_dirs(reader);
+    let mut out = Vec::new();
+    for cat in &cats {
+        let mut metas: Vec<SubMeta> = Vec::new();
+        for group in &cat.subs {
+            match group {
+                SubGroup::Explicit(def) => metas.push(SubMeta::from_def(def)),
+                SubGroup::AutoDirs(def) => {
+                    let mut dirs: Vec<String> = dirs_under(reader.files(), def.prefix).into_iter().collect();
+                    dirs.sort_by_key(|d| auto_dir_sort_key(d));
+                    for d in dirs {
+                        metas.push(SubMeta {
+                            id: d.clone(),
+                            label: auto_dir_label(&d),
+                            default: def.default,
+                            auto_new: false,
+                            warning: String::new(),
+                            tooltip: String::new(),
+                        });
+                    }
                 }
             }
         }
+        for id in &unknown {
+            if guess_new_chat_parent(id) == cat.id {
+                metas.push(new_chat_meta(id));
+            }
+        }
+        if cat.id == "dota_plus" && !sb_unknown.is_empty() {
+            metas.push(soundboard_new_meta());
+        }
+        out.push((cat.id.to_string(), metas));
+    }
+    out
+}
 
-        let mut chat_selectors: Vec<ChatSelector> = Vec::new();
-        for cat_id in &required_ids {
-            let category = find_category(cat_id).unwrap();
-            for selector in &category.selectors {
-                if let Selector::Chat(cs) = selector {
-                    chat_selectors.push(cs.clone());
+/// Статический набор подкатегорий (на случай, если VPK недоступен для обнаружения).
+pub fn static_metas() -> Vec<(String, Vec<SubMeta>)> {
+    categories()
+        .iter()
+        .map(|cat| {
+            let metas = cat
+                .subs
+                .iter()
+                .filter_map(|g| match g {
+                    SubGroup::Explicit(def) => Some(SubMeta::from_def(def)),
+                    SubGroup::AutoDirs(_) => None,
+                })
+                .collect();
+            (cat.id.to_string(), metas)
+        })
+        .collect()
+}
+
+fn is_wheel_file(path: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| compile_fnmatch("*_wheel_*"));
+    let base = path.rsplit('/').next().unwrap_or(path);
+    re.is_match(&base.to_lowercase())
+}
+
+fn apply_filter(files: BTreeMap<String, String>, filter: FileFilter) -> Result<BTreeMap<String, String>, String> {
+    match filter {
+        FileFilter::None => Ok(files),
+        FileFilter::WheelOnly => Ok(files.into_iter().filter(|(p, _)| is_wheel_file(p)).collect()),
+        FileFilter::RegularOnly => Ok(files.into_iter().filter(|(p, _)| !is_wheel_file(p)).collect()),
+        FileFilter::Regex(rx) => {
+            let re = Regex::new(rx).map_err(|e| format!("Ошибка regex подкатегории: {e}"))?;
+            Ok(files.into_iter().filter(|(p, _)| re.is_match(p)).collect())
+        }
+    }
+}
+
+fn resolve_selector(
+    reader: &VpkReader,
+    catalog: &mut ChatCatalog,
+    selector: &Selector,
+    log: &Logger,
+) -> Result<BTreeMap<String, String>, String> {
+    match selector {
+        Selector::Path(ps) => {
+            let mut found = reader.find_files_by_pattern(&ps.pattern);
+            let exclude_path_re = match &ps.exclude_regex {
+                Some(p) => Some(
+                    RegexBuilder::new(p)
+                        .case_insensitive(true)
+                        .build()
+                        .map_err(|e| format!("Ошибка exclude-regex: {e}"))?,
+                ),
+                None => None,
+            };
+            found.retain(|path| {
+                !ps.exclude_prefixes.iter().any(|prefix| path.starts_with(prefix.as_str()))
+                    && !exclude_path_re.as_ref().map(|re| re.is_match(path)).unwrap_or(false)
+            });
+            log.info(format!("Паттерн '{}': найдено {} файлов", ps.pattern, found.len()));
+            Ok(found.into_iter().map(|p| (p, ps.stub.as_str().to_string())).collect())
+        }
+        Selector::Chat(cs) => {
+            let set = catalog.resolve(cs)?;
+            Ok(set.into_iter().map(|p| (p, "sound".to_string())).collect())
+        }
+    }
+}
+
+/// Полный план: все категории, все обнаруженные подкатегории и их файлы (с учётом исключений).
+pub fn build_plan(reader: &VpkReader, log: &Logger) -> Result<Plan, String> {
+    let cats = categories();
+    let file_lookup: HashMap<String, String> = reader.files().iter().map(|p| (p.to_lowercase(), p.clone())).collect();
+    let unknown = unknown_chat_ids(reader);
+
+    // Все ChatSelector'ы, которые понадобятся для плана.
+    let mut chat_selectors: Vec<ChatSelector> = Vec::new();
+    let add_cs = |sel: &ChatSelector, list: &mut Vec<ChatSelector>| {
+        if !list.contains(sel) {
+            list.push(sel.clone());
+        }
+    };
+    for cat in &cats {
+        for sel in &cat.base_selectors {
+            if let Selector::Chat(cs) = sel {
+                add_cs(cs, &mut chat_selectors);
+            }
+        }
+        for group in &cat.subs {
+            if let SubGroup::Explicit(def) = group {
+                for sel in &def.selectors {
+                    if let Selector::Chat(cs) = sel {
+                        add_cs(cs, &mut chat_selectors);
+                    }
                 }
             }
         }
-        let mut catalog = if !chat_selectors.is_empty() {
-            Some(self.build_catalog(&chat_selectors)?)
+    }
+    for id in &unknown {
+        add_cs(&ChatSelector::new().categories(&[id.as_str()]), &mut chat_selectors);
+    }
+
+    log.info("Извлечение официальных chat_wheel и soundevents из архива...");
+    let mut scripts: Vec<String> = Vec::new();
+    for cs in &chat_selectors {
+        let list = std::iter::once(&cs.script).chain(if cs.categories.is_empty() {
+            None
+        } else {
+            Some(&cs.category_script)
+        });
+        for s in list {
+            if !scripts.contains(s) {
+                scripts.push(s.clone());
+            }
+        }
+    }
+    let mut loaded: HashMap<String, vdf::VdfValue> = HashMap::new();
+    for script in &scripts {
+        let raw = reader
+            .read_file(script)
+            .map_err(|_| format!("Официальный скрипт не извлечён: {script}"))?;
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let parsed = vdf::parse(&text)?;
+        let root = match parsed.get("chat_wheel") {
+            Some(inner) => inner.clone(),
+            None => parsed,
+        };
+        loaded.insert(script.clone(), root);
+    }
+    let mut catalog = ChatCatalog::new(loaded, &file_lookup, log);
+    catalog.build_event_index(&chat_selectors, reader)?;
+
+    let mut categories_out: Vec<ResolvedCategory> = Vec::new();
+    for cat in &cats {
+        let mut raw_subs: Vec<(SubMeta, BTreeMap<String, String>)> = Vec::new();
+        let base_pool: Option<BTreeMap<String, String>> = if !cat.base_selectors.is_empty() {
+            let mut pool = BTreeMap::new();
+            for sel in &cat.base_selectors {
+                let files = resolve_selector(reader, &mut catalog, sel, log)?;
+                merge_into(&mut pool, files);
+            }
+            Some(pool)
         } else {
             None
         };
 
-        let mut resolved: Vec<(String, std::collections::BTreeMap<String, String>)> = Vec::new();
-        for cat_id in &required_ids {
-            let category = find_category(cat_id).unwrap();
-            let files = self.resolve_category(category, catalog.as_mut(), hero_full)?;
-            resolved.push((cat_id.clone(), files));
-        }
-
-        for cat_id in selected_ids {
-            let category = find_category(cat_id).unwrap();
-            for excluded_id in &category.exclude_categories {
-                let excluded_files: HashSet<String> = resolved
-                    .iter()
-                    .find(|(id, _)| id == excluded_id)
-                    .map(|(_, files)| files.keys().cloned().collect())
-                    .unwrap_or_default();
-                let Some(entry) = resolved.iter_mut().find(|(id, _)| id == cat_id) else {
-                    continue;
-                };
-                let before = entry.1.len();
-                entry.1.retain(|path, _| !excluded_files.contains(path));
-                let excluded_count = before - entry.1.len();
-                if excluded_count > 0 {
-                    let excluded_label = find_category(excluded_id).map(|c| c.label).unwrap_or(*excluded_id);
-                    self.log.info(format!(
-                        "{}: исключено {} файлов категории '{}'",
-                        category.label, excluded_count, excluded_label
-                    ));
+        for group in &cat.subs {
+            match group {
+                SubGroup::Explicit(def) => {
+                    let raw = if let Some(pool) = &base_pool {
+                        apply_filter(pool.clone(), def.filter)?
+                    } else {
+                        let mut files = BTreeMap::new();
+                        for sel in &def.selectors {
+                            let f = resolve_selector(reader, &mut catalog, sel, log)?;
+                            merge_into(&mut files, f);
+                        }
+                        apply_filter(files, def.filter)?
+                    };
+                    raw_subs.push((SubMeta::from_def(def), raw));
                 }
-            }
-        }
-
-        let mut result: Vec<(String, std::collections::BTreeMap<String, String>)> = Vec::new();
-        for id in selected_ids {
-            if let Some(pos) = resolved.iter().position(|(rid, _)| rid == id) {
-                if !result.iter().any(|(rid, _)| rid == id) {
-                    result.push(resolved[pos].clone());
-                }
-            }
-        }
-        self.log_overlaps(&resolved, all_categories);
-        Ok(result)
-    }
-
-    fn build_catalog<'b>(&'b self, selectors: &[ChatSelector]) -> Result<ChatCatalog<'b>, String> {
-        let mut unique_selectors: Vec<ChatSelector> = Vec::new();
-        for s in selectors {
-            if !unique_selectors.contains(s) {
-                unique_selectors.push(s.clone());
-            }
-        }
-        let mut scripts: Vec<String> = Vec::new();
-        for selector in &unique_selectors {
-            for s in std::iter::once(&selector.script).chain(
-                if selector.categories.is_empty() { None } else { Some(&selector.category_script) },
-            ) {
-                if !scripts.contains(s) {
-                    scripts.push(s.clone());
-                }
-            }
-        }
-
-        self.log.info("Извлечение официальных chat_wheel и soundevents из архива...");
-        let mut loaded_scripts: HashMap<String, vdf::VdfValue> = HashMap::new();
-        for script in &scripts {
-            let raw = self.reader.read_file(script).map_err(|_| {
-                format!("Официальный скрипт не извлечён: {script}")
-            })?;
-            let text = String::from_utf8_lossy(&raw).into_owned();
-            let parsed = vdf::parse(&text)?;
-            let root = match parsed.get("chat_wheel") {
-                Some(inner) => inner.clone(),
-                None => parsed,
-            };
-            loaded_scripts.insert(script.clone(), root);
-        }
-
-        let mut catalog = ChatCatalog::new(loaded_scripts, &self.file_lookup, self.log);
-        catalog.build_event_index(&unique_selectors, self.reader)?;
-        for selector in &unique_selectors {
-            catalog.resolve(selector)?;
-        }
-        Ok(catalog)
-    }
-
-    fn resolve_category<'b>(
-        &'b self,
-        category: &Category,
-        catalog: Option<&mut ChatCatalog<'b>>,
-        hero_full: bool,
-    ) -> Result<std::collections::BTreeMap<String, String>, String> {
-        let mut files: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-        let mut catalog = catalog;
-        for selector in &category.selectors {
-            match selector {
-                Selector::Path(ps) => {
-                    let mut found = self.reader.find_files_by_pattern(&ps.pattern);
-                    let exclude_path_re = match &ps.exclude_regex {
-                        Some(p) => Some(
-                            regex::RegexBuilder::new(p)
+                SubGroup::AutoDirs(def) => {
+                    let mut dirs: Vec<String> = dirs_under(reader.files(), def.prefix).into_iter().collect();
+                    dirs.sort_by_key(|d| auto_dir_sort_key(d));
+                    let exclude_re = match def.exclude_regex {
+                        Some(rx) => Some(
+                            RegexBuilder::new(rx)
                                 .case_insensitive(true)
                                 .build()
-                                .map_err(|e| format!("Ошибка exclude-regex: {e}"))?,
+                                .map_err(|e| format!("Ошибка regex авто-подкатегории: {e}"))?,
                         ),
                         None => None,
                     };
-                    found.retain(|path| {
-                        !ps.exclude_prefixes.iter().any(|prefix| path.starts_with(prefix.as_str()))
-                            && !exclude_path_re.as_ref().map(|re| re.is_match(path)).unwrap_or(false)
-                    });
-                    self.log.info(format!(
-                        "Паттерн '{}': найдено {} файлов",
-                        ps.pattern,
-                        found.len()
-                    ));
-                    for path in found {
-                        files.insert(path, ps.stub.as_str().to_string());
+                    let mut total_raw = 0usize;
+                    for d in dirs {
+                        let pattern = format!("{}/{}/**/*.vsnd_c", def.prefix, d);
+                        let mut files = reader.find_files_by_pattern(&pattern);
+                        if let Some(re) = &exclude_re {
+                            files.retain(|p| !re.is_match(p));
+                        }
+                        total_raw += files.len();
+                        let map: BTreeMap<String, String> = files.into_iter().map(|p| (p, "sound".to_string())).collect();
+                        raw_subs.push((
+                            SubMeta {
+                                id: d.clone(),
+                                label: auto_dir_label(&d),
+                                default: def.default,
+                                auto_new: false,
+                                warning: String::new(),
+                                tooltip: String::new(),
+                            },
+                            map,
+                        ));
                     }
-                }
-                Selector::Chat(cs) => {
-                    let Some(cat) = catalog.as_deref_mut() else {
-                        return Err("Каталог sound events не инициализирован".to_string());
-                    };
-                    for path in cat.resolve(cs)? {
-                        files.insert(path, StubKind::Sound.as_str().to_string());
-                    }
+                    log.info(format!("Паттерн '{}/**/*.vsnd_c': найдено {} файлов", def.prefix, total_raw));
                 }
             }
         }
 
-        if let Some(safe_pattern) = category.safe_file_pattern {
-            if !hero_full {
-                let before = files.len();
-                let re = crate::vpk::v2::compile_fnmatch(safe_pattern);
-                files.retain(|path, _| {
-                    let basename = path.rsplit('/').next().unwrap_or(path);
-                    re.is_match(&basename.to_lowercase())
+        // Новые категории колеса чата из обновления игры.
+        for id in &unknown {
+            if guess_new_chat_parent(id) != cat.id {
+                continue;
+            }
+            let cs = ChatSelector::new().categories(&[id.as_str()]);
+            let files = catalog.resolve(&cs)?;
+            if files.is_empty() {
+                continue;
+            }
+            let map: BTreeMap<String, String> = files.into_iter().map(|p| (p, "sound".to_string())).collect();
+            raw_subs.push((new_chat_meta(id), map));
+        }
+
+        // Раскладываем файлы по подкатегориям: первый совпавший забирает файл.
+        let mut claimed: BTreeSet<String> = BTreeSet::new();
+        let mut subs_out: Vec<ResolvedSub> = Vec::new();
+        for (meta, raw) in raw_subs {
+            let mut files = BTreeMap::new();
+            for (p, stub) in raw {
+                if claimed.insert(p.clone()) {
+                    files.insert(p, stub);
+                }
+            }
+            subs_out.push(ResolvedSub { meta, files });
+        }
+        if let Some(pool) = &base_pool {
+            let leftover: Vec<String> = pool.keys().filter(|p| !claimed.contains(*p)).cloned().collect();
+            if !leftover.is_empty() {
+                if let Some(last) = subs_out.last_mut() {
+                    for p in leftover {
+                        let stub = pool.get(&p).cloned().unwrap_or_else(|| "sound".to_string());
+                        last.files.insert(p, stub);
+                    }
+                }
+            }
+        }
+        categories_out.push(ResolvedCategory {
+            id: cat.id.to_string(),
+            label: cat.label.to_string(),
+            subs: subs_out,
+        });
+    }
+
+    // Авто-бакет: новые звуки саундборда в подпапках, не попавшие ни в одну известную подкатегорию.
+    {
+        let mut claimed_any: BTreeSet<String> = BTreeSet::new();
+        for c in &categories_out {
+            for s in &c.subs {
+                claimed_any.extend(s.files.keys().cloned());
+            }
+        }
+        let prefix = "sounds/misc/soundboard/";
+        let mut new_files: BTreeMap<String, String> = BTreeMap::new();
+        for p in reader.files() {
+            let lower = p.to_lowercase();
+            if !(lower.starts_with(prefix) && lower.ends_with(".vsnd_c")) {
+                continue;
+            }
+            let rest = &p[prefix.len()..];
+            if !rest.contains('/') {
+                continue;
+            }
+            if !claimed_any.contains(p) {
+                new_files.insert(p.clone(), "sound".to_string());
+            }
+        }
+        if !new_files.is_empty() {
+            if let Some(dp) = categories_out.iter_mut().find(|c| c.id == "dota_plus") {
+                let n = new_files.len();
+                dp.subs.push(ResolvedSub {
+                    meta: soundboard_new_meta(),
+                    files: new_files,
                 });
-                self.log.info(format!(
-                    "{}: безопасный режим, {} из {} файлов",
-                    category.label,
-                    files.len(),
-                    before
-                ));
-            } else {
-                self.log.warning(format!(
-                    "{}: включён полный режим, обычные реплики также будут заглушены",
-                    category.label
+                log.warning(format!(
+                    "Обнаружены новые звуки саундборда: {n} файлов — добавлены в подкатегорию «Прочие звуки саундборда» (Dota Plus и саундборд)."
                 ));
             }
         }
-        Ok(files)
     }
 
-    fn log_overlaps(
-        &self,
-        resolved: &[(String, std::collections::BTreeMap<String, String>)],
-        all_categories: &[Category],
-    ) {
-        let label = |id: &str| {
-            all_categories
+    // Исключения категорий (например, team_fans минус файлы international).
+    for cat in &cats {
+        if cat.exclude_categories.is_empty() {
+            continue;
+        }
+        for dep_id in &cat.exclude_categories {
+            let dep_files: BTreeSet<String> = categories_out
                 .iter()
-                .find(|c| c.id == id)
-                .map(|c| c.label)
-                .unwrap_or("")
-        };
-        for i in 0..resolved.len() {
-            for j in (i + 1)..resolved.len() {
-                let (first_id, first_files) = &resolved[i];
-                let (second_id, second_files) = &resolved[j];
-                let overlap: Vec<&String> = first_files
-                    .keys()
-                    .filter(|p| second_files.contains_key(*p))
-                    .collect();
-                if overlap.is_empty() {
-                    continue;
+                .find(|c| c.id == *dep_id)
+                .map(|c| c.full_files())
+                .unwrap_or_default();
+            if dep_files.is_empty() {
+                continue;
+            }
+            let dep_label = cats.iter().find(|c| c.id == *dep_id).map(|c| c.label).unwrap_or(dep_id);
+            let mut removed = 0usize;
+            if let Some(cat_out) = categories_out.iter_mut().find(|c| c.id == cat.id) {
+                for sub_out in cat_out.subs.iter_mut() {
+                    let before = sub_out.files.len();
+                    sub_out.files.retain(|p, _| !dep_files.contains(p));
+                    removed += before - sub_out.files.len();
                 }
-                self.log.warning(format!(
-                    "Пересечение категорий '{}' и '{}': {} общих файлов",
-                    label(first_id),
-                    label(second_id),
-                    overlap.len()
-                ));
-                let mut sorted = overlap.clone();
-                sorted.sort();
-                self.log.debug(format!(
-                    "Общие файлы категорий {first_id}/{second_id}: {}",
-                    sorted.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
-                ));
+            }
+            if removed > 0 {
+                log.info(format!("{}: исключено {} файлов категории '{}'", cat.label, removed, dep_label));
             }
         }
     }
+
+    Ok(Plan { categories: categories_out })
 }
 
-/// Компиляция regex с теми же флагами, что и в Python (IGNORECASE).
-pub fn compile_ci(pattern: &str) -> Result<Regex, String> {
-    Regex::new(&format!("(?i){pattern}")).map_err(|e| format!("Ошибка regex '{pattern}': {e}"))
+/// Собирает итоговый набор файлов по выбранным подкатегориям и логирует пересечения.
+pub fn resolve_selection(
+    plan: &Plan,
+    selected: &[(String, Vec<String>)],
+    log: &Logger,
+) -> Result<Vec<(String, BTreeMap<String, String>)>, String> {
+    let unknown: Vec<&str> = selected
+        .iter()
+        .map(|(c, _)| c.as_str())
+        .filter(|c| plan.category(c).is_none())
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!("Неизвестные категории: {}", unknown.join(", ")));
+    }
+
+    let mut result: Vec<(String, BTreeMap<String, String>)> = Vec::new();
+    for (cat_id, sub_ids) in selected {
+        let Some(cat) = plan.category(cat_id) else {
+            continue;
+        };
+        let mut files: BTreeMap<String, String> = BTreeMap::new();
+        for sub_id in sub_ids {
+            if let Some(sub) = cat.subs.iter().find(|s| &s.meta.id == sub_id) {
+                for (p, stub) in &sub.files {
+                    files.entry(p.clone()).or_insert_with(|| stub.clone());
+                }
+            }
+        }
+        result.push((cat_id.clone(), files));
+    }
+
+    // Пересечения между выбранными категориями.
+    for i in 0..result.len() {
+        for j in (i + 1)..result.len() {
+            let (first_id, first_files) = &result[i];
+            let (second_id, second_files) = &result[j];
+            let overlap: Vec<&String> = first_files.keys().filter(|p| second_files.contains_key(*p)).collect();
+            if overlap.is_empty() {
+                continue;
+            }
+            let first_label = plan.category(first_id).map(|c| c.label.as_str()).unwrap_or(first_id);
+            let second_label = plan.category(second_id).map(|c| c.label.as_str()).unwrap_or(second_id);
+            log.warning(format!(
+                "Пересечение категорий '{}' и '{}': {} общих файлов",
+                first_label,
+                second_label,
+                overlap.len()
+            ));
+            let mut sorted = overlap.clone();
+            sorted.sort();
+            log.debug(format!(
+                "Общие файлы категорий {first_id}/{second_id}: {}",
+                sorted.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_dir_labels_and_order() {
+        assert_eq!(auto_dir_label("season_13"), "Сезон 13");
+        assert_eq!(auto_dir_label("ti_2022"), "TI 2022");
+        assert_eq!(auto_dir_label("custom_dir"), "custom_dir");
+        let mut dirs = vec!["ti_2022".to_string(), "season_10".to_string(), "season_2".to_string(), "ti_2021".to_string()];
+        dirs.sort_by_key(|d| auto_dir_sort_key(d));
+        assert_eq!(dirs, vec!["season_2", "season_10", "ti_2021", "ti_2022"]);
+    }
+
+    #[test]
+    fn compiled_paths() {
+        assert_eq!(compiled_file_path("sounds/ambient/horn_dire.vsnd"), "sounds/ambient/horn_dire.vsnd_c");
+        assert_eq!(compiled_file_path("/Sounds/Misc/SprayPaint.vsnd"), "sounds/misc/spraypaint.vsnd_c");
+    }
 }

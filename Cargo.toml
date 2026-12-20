@@ -1,6 +1,6 @@
 [package]
 name = "dota-sound-silencer"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 description = "Dota 2 Silencer — disables annoying chat wheel sounds, taunts and sprays"
 

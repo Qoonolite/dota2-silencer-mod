@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, Vec2
 use std::sync::Arc;
 
 pub const APP_TITLE: &str = "Dota 2 Sound Silencer";
-pub const APP_VERSION: &str = "v2.3";
+pub const APP_VERSION: &str = "v2.4";
 
 // ===== Фон =====
 pub const BG_TOP: Color32 = Color32::from_rgb(0x0C, 0x0F, 0x16);
