@@ -1,276 +1,251 @@
 # Dota 2 Silencer — документация для разработчика / агента
 
-Полное описание проекта: что это, как устроено, что установить и как собрать.
+Полное описание проекта: что это, как устроено, как собрать и проверять.
 Читать целиком перед любыми изменениями.
 
 ---
 
 ## 1. Что делает проект
 
-Windows-утилита с GUI (PyQt6), которая отключает раздражающий контент в Dota 2:
+Windows-утилита с GUI (Rust + egui/eframe) в одном исполняемом файле `DotaSoundSilencer.exe`.
+Отключает раздражающий контент в Dota 2:
 
 - звуки Dota Plus, саундборда и The International;
 - реплики кастеров, сообщества и фанатские наборы команд;
-- реплики героев в колесе чата, включая безопасный и полный режимы;
-- только звуки насмешек героев;
+- реплики героев в колесе чата (безопасный и полный режимы);
+- звуки насмешек героев;
 - реплики сезонных событий;
 - граффити (спреи) и звук напыления.
 
-**Принцип работы:** Dota 2 подгружает языковую папку `game/dota_russian` поверх основных
-архивов. Программа находит целевые файлы в `game/dota/pak01_dir.vpk`, берёт файлы-заглушки
-(тишина / прозрачная текстура) и упаковывает их под именами оригиналов в
-`game/dota_russian/pak02_dir.vpk`. Оригинальные файлы игры **не изменяются**.
-Удаление `pak02_dir.vpk` полностью откатывает мод; в UI для этого есть кнопка
-«Восстановить всё» с подтверждением.
+**Принцип работы:** Dota 2 подгружает языковую папку `game/dota_russian` поверх основных архивов.
+Программа читает `game/dota/pak01_dir.vpk` и чанки `pak01_NNN.vpk`, разбирает скрипты колеса чата и
+бинарные `soundevents/*.vsndevts_c`, находит целевые `.vsnd_c` / `.vtex_c` и упаковывает вместо них
+заглушки (тишина / прозрачная текстура) в `game/dota_russian/pak02_dir.vpk` (VPK v1).
+Оригинальные файлы игры не изменяются; удаление `pak02_dir.vpk` полностью откатывает мод.
 
-**Критичное ограничение:** работает только с русской озвучкой (`AudioLanguage = russian`
-в `game/dota/cfg/boot.vcfg`). С июля 2026 язык интерфейса и озвучки в Dota 2 — независимые
-настройки; языковая папка монтируется по языку озвучки. Для других языков отдельной папки
-нет (`dota_english` не существует) — метод неприменим.
+**Критичное ограничение:** только русская озвучка (`AudioLanguage = russian` в настройках Dota 2).
 
 ---
 
-## 2. Стек и инструменты
+## 2. Правила работы
 
-| Инструмент | Версия | Назначение |
-|---|---|---|
-| Python | 3.11+ | Язык проекта (разработка велась на 3.11) |
-| PyQt6 / PyQt6-Qt6 | **6.6.1 (пин обязателен)** | GUI. Пин нужен: на более новых Qt6 были проблемы совместимости |
-| PyInstaller | 6.5.0 | Сборка onefile exe |
-| `vrf_cli.exe` | последний релиз | Листинг, извлечение и декомпиляция VPK Source 2. Источник: [ValveResourceFormat](https://github.com/ValveResourceFormat/ValveResourceFormat/) → `cli-windows-x64.zip` |
-| `vpk.exe` | из Source **1** SDK | Упаковка итогового VPK v1. Именно Source 1 — его формат читает `dota_russian` |
-| vdf, numpy | см. requirements.txt | Парсинг `libraryfolders.vdf` и официальных `chat_wheel`-скриптов, служебное |
-
-Окружение: Windows 10/11, Git Bash. IDE — PyCharm (`.idea/` в репо).
-
----
-
-## 3. Установка для разработки
-
-```bash
-git clone https://github.com/Qoonolite/dota2-silencer-mod.git
-cd dota2-silencer-mod
-python -m venv .venv
-.venv/Scripts/python.exe -m pip install -r requirements.txt
-```
-
-**Внешние инструменты (в репозиторий НЕ входят — размер и лицензии):**
-
-```
-tools/vpk/vpk.exe (+ tier0.dll, vstdlib.dll и др. из Source SDK)
-tools/vrf/vrf_cli.exe (+ все dll из cli-windows-x64.zip)
-```
-
-Без них чтение и запись VPK невозможны: `VPKReader` и `VPKWriterV1` ищут их
-в `tools/` рядом с проектом (из исходников) или рядом с exe (в сборке).
-
-Для полноценного теста нужна установленная Dota 2 (путь вида
-`...\steamapps\common\dota 2 beta`).
+1. **Ничего не коммитить, не пушить и не делать релизы без явной команды пользователя.**
+2. Язык UI, логов и сообщений — русский. Документация — русская.
+3. `oldproject/` — архив старой Python-версии. Основной проект от него **не зависит**: никаких
+   вызовов Python, `vrf_cli.exe`, `vpk.exe`, PowerShell-костылей и т.п.
+4. Никаких внешних бинарников в рантайме: чтение/запись VPK, парсинг KV3/VDF и выбор папки —
+   всё нативно на Rust.
+5. Тестовые данные из Dota 2 лежат в `testdata/` (в git не входит). Папку установки игры в тестах
+   не изменять; сборку `pak02` проверять на песочнице (см. §6).
+6. В игре эффект проверяет пользователь. Без его ручной проверки не считать эффект подтверждённым.
 
 ---
 
-## 4. Структура проекта
+## 3. Стек
 
-```
-dota-sound-silencer/
-├── AGENTS.md                  ← этот файл
-├── README.md                  ← пользовательская документация (GitHub)
-├── requirements.txt           ← PyQt6==6.6.1, PyQt6-Qt6==6.6.1, numpy, vdf, pyinstaller
-├── buildbuild.spec            ← АКТУАЛЬНЫЙ spec PyInstaller (имя exe: DotaSoundSilencer)
-├── main.spec                  ← устаревший spec (собирает main.exe), не использовать
-├── find_sounds.py, hex_dump.py← разовые отладочные скрипты
-│
-├── src/
-│   ├── main.py                ← вход: QApplication + DARK_THEME + App
-│   ├── app.py                 ← QMainWindow: 860x780, минимум 760x640, заголовок и иконка
-│   ├── core/
-│   │   ├── categories.py      ← data-driven CATEGORIES: 8 категорий, PathSelector/ChatSelector,
-│   │   │                        defaults, описания, safe hero mode и межкатегорийные исключения
-│   │   ├── category_resolver.py ← CategoryResolver: паттерны, официальные chat_wheel/soundevents,
-│   │   │                          точные пути .vsnd_c, дедупликация и логирование пересечений
-│   │   ├── processor.py       ← SoundProcessor: сборка pak02_dir.vpk, output_path(), restore()
-│   │   ├── vpk_reader.py      ← VPKReader: листинг pak01_dir.vpk через vrf_cli,
-│   │   │                        find_files_by_pattern (fnmatch + **), extract() с опцией -d
-│   │   ├── vpk_writer.py      ← VPKWriterV1: обёртка над vpk.exe (Source 1),
-│   │   │                        ищет vpk.exe в tools/vpk/ рядом с exe/проектом
-│   │   └── path_finder.py     ← автопоиск dota 2 beta: реестр Steam, libraryfolders.vdf,
-│   │                            стандартные пути; validate_user_path()
-│   ├── ui/
-│   │   ├── main_window.py     ← двухколоночные категории, scroll, select all/none, счётчик,
-│   │   │                        hero full toggle, ProcessWorker(QThread), прогресс,
-│   │   │                        сворачиваемый журнал и Restore all
-│   │   ├── path_dialog.py     ← диалог ручного выбора пути к игре
-│   │   ├── progress_dialog.py ← (legacy, не используется в основном потоке)
-│   │   └── styles.py          ← DARK_THEME: вся QSS-тема (Google Material dark gray)
-│   ├── utils/
-│   │   ├── config.py          ← Config (синглтон, JSON): путь, cat_<id>, hero_full, миграция v2.1
-│   │   └── logger.py          ← GUILogger (синглтон): pyqtSignal(level,msg) + файл app.log
-│   ├── data/                  ← пусто (зарезервировано, пакуется в exe)
-│   └── assets/
-│       ├── app_icon.png/.ico  ← иконка приложения (генерируется tools/make_icon.py)
-│       ├── silence_stub.vsnd_c     ← заглушка-тишина (<1 сек) для .vsnd_c
-│       └── transparent_stub.vtex_c ← прозрачная текстура движка для .vtex_c
-│
-├── tools/
-│   ├── vpk/                   ← vpk.exe + dll (НЕ в git)
-│   ├── vrf/                   ← vrf_cli.exe + dll (НЕ в git)
-│   ├── make_icon.py           ← генератор иконки (PyQt6 QPainter)
-│   ├── preview_ui.py          ← оффскрин-рендер окна в tools/ui_preview.png
-│   └── ui_preview.png         ← артефакт превью (в git не коммитить)
-│
-├── build/                     ← кэш PyInstaller (в git не входит)
-└── dist/                      ← результат сборки (в git не входит)
-    ├── DotaSoundSilencer.exe
-    └── tools/                 ← копия tools/ для релизного архива
+| Компонент | Что используется |
+|---|---|
+| Язык | Rust (stable, edition 2021, MSVC toolchain) |
+| GUI | `eframe` / `egui` 0.38 (renderer `glow`) |
+| Иконки/шрифты | `image` (PNG), встроенные Roboto + DejaVu Sans |
+| JSON | `serde_json` |
+| Regex | `regex` (IGNORECASE, паттерны категорий) |
+| Сжатие KV3 | `lz4_flex` (LZ4 block), `ruzstd` (zstd) |
+| VPK v1 | свой CRC32 (`crc32fast`) |
+| Время | `chrono` (локальные метки в логах) |
+| Win32 | `winreg` (реестр Steam), `windows` (IFileOpenDialog), `winresource` (иконка/версия exe) |
+
+Сборка: `cargo build --release` → `target\release\DotaSoundSilencer.exe` (~11 МБ, один файл).
+
+---
+
+## 4. Структура
+
+```text
+Cargo.toml, Cargo.lock, build.rs (иконка и версия exe)
+src/
+  main.rs            вход: без аргументов — GUI, с аргументами — CLI
+  lib.rs             модули библиотеки
+  cli.rs             CLI: resolve, verify-kv3, list, build, apply, restore
+  categories.rs      8 категорий, PathSelector/ChatSelector, тексты UI
+  resolver.rs        ChatCatalog + CategoryResolver: chat_wheel, soundevents, safe/full, пересечения
+  kv3.rs             ресурсный контейнер Source 2 + бинарный KV3 v1–v5 (LZ4/uncompressed/zstd)
+  vdf.rs             парсер KeyValues (VDF) для chat_wheel и libraryfolders.vdf
+  vpk/v2.rs          чтение pak01_dir.vpk (VPK v2), find_files_by_pattern (fnmatch-семантика)
+  vpk/v1.rs          запись pak02_dir.vpk (VPK v1, данные внутри dir-файла)
+  processor.rs       SoundProcessor: сборка pak02, output_path(), restore(), заглушки
+  path_finder.rs     поиск Dota 2 (реестр, libraryfolders.vdf, дефолтные пути)
+  folder_picker.rs   нативный выбор папки (IFileOpenDialog, COM, отдельный STA-поток)
+  config.rs          Config: JSON, миграция cat_wheel_sounds/cat_sprays, hero_full
+  log.rs             Logger: файл %APPDATA%\DotaSoundSilencer\logs\app.log + подписчик (GUI/CLI)
+  gui/
+    mod.rs           GuiApp: состояние, события, воркер, раскладка окна
+    theme.rs         палитра, шрифты, стили egui, константы геометрии
+    widgets.rs       кастомные виджеты: кнопки, карточка категории, чипы, прогресс, ссылки
+    dialogs.rs       модальные окна (сообщения, подтверждение, выбор пути)
+assets/
+  app_icon.png/.ico, silence_stub.vsnd_c, transparent_stub.vtex_c
+  fonts/             Roboto Regular/Medium (Apache 2.0), DejaVuSans (DejaVu), лицензии
+oldproject/          архив Python-версии (src, tools с vrf/vpk, docs, .venv) — не использовать
+testdata/            локальные VPK (игнорируются git)
 ```
 
 ---
 
-## 5. Запуск из исходников
+## 5. Ключевая логика
 
-```bash
-.venv/Scripts/python.exe src/main.py
+### Категории и селекторы (`categories.rs`)
+
+Порядок `categories()` задаёт сетку 2×4. ID: `dota_plus`, `international`, `community`, `team_fans`
+(вкл.), `hero_chat`, `taunts` (выкл.), `seasonal_events`, `sprays` (вкл.).
+`PathSelector` — fnmatch-паттерн (`**` поддержан), тип заглушки (`sound`/`texture`), исключения
+(префиксы, regex). `ChatSelector` — скрипт, категории из `chat_wheel_categories.txt`, include/exclude regex.
+
+### Резолвер (`resolver.rs`)
+
+1. Зависимости: `team_fans` исключает файлы категории `international`.
+2. Скрипты `chat_wheel*.txt` читаются из VPK и парсятся VDF (корень `chat_wheel`).
+3. `soundevents/*.vsndevts_c` читаются из VPK и парсятся как `kv3::parse_resource`:
+   событие → `vsnd_files` (строка или массив) → `compiled_file_path` → `.vsnd_c` в индексе VPK.
+4. Сообщения: `messages` + `hero_messages`; учитываются `categories`/`include_regex`/`exclude_regex`
+   (поиск по `message_id\nevent\nотсортированные файлы`, без учёта регистра).
+5. `hero_chat` safe mode: только basename по `*_wheel_*`; full — все.
+6. Исключения категорий и логирование пересечений (warning + debug-список).
+7. Результат: `Vec<(cat_id, BTreeMap<путь, тип заглушки>)>`.
+
+### Повторное применение и откат
+
+- `processor::build_pack` при каждом запуске удаляет старый `pak02_dir.vpk` и пишет новый только из
+  текущего набора категорий → применение меньшего набора автоматически возвращает снятые категории.
+- `processor::restore` удаляет `pak02_dir.vpk` целиком (кнопка «Восстановить всё»).
+- `processor::mod_state(dota_path) -> Option<usize>` читает фактическое состояние архива мода
+  (`vpk::v1::count_entries`): `None` — архива нет, `Some(n)` — есть, n записей. GUI показывает это в
+  панели «Папка игры»: «Мод применён · N файлов» / «Мод не применён», обновляется при старте, смене
+  пути, после применения и после отката.
+- Если архив уже был до применения, в диалоге успеха добавляется строка о замене предыдущего набора.
+
+### Форматы
+
+- **VPK v2** (`pak01_dir.vpk`): сигнатура `0x55AA1234`, версия 2, заголовок 28 байт (sig, ver,
+  tree_size, file_data_size, archive_md5, other_md5, sig_size), дерево расширение → папка → имя →
+  запись 18 байт (crc, preload, archive, offset, length, terminator; при archive=0x7FFF —
+  расширенная запись). Данные читаются лениво из `pak01_NNN.vpk` рядом с dir-файлом.
+  В список попадают пути, проходящие ту же проверку, что старый regex (401 168 из 401 175; 7
+  служебных записей с папкой-пробелом отбрасываются).
+- **VPK v1** (`pak02_dir.vpk`): заголовок 12 байт (sig, 1, tree_size), дерево (ext → folder → name,
+  запись 18 байт, archive=0x7FFF, terminator=0xFFFF), данные подряд в том же файле. Порядок в дереве:
+  расширение → папка → имя (BTreeMap). CRC32 — стандартный IEEE.
+- **Ресурс Source 2**: u32 размер, u16 headerVersion=12, u16 version, u32 blockOffset, u32 blockCount;
+  таблица блоков по 12 байт (тип 4 символа, rel offset от позиции после типа, размер). Блок `DATA` —
+  бинарный KV3.
+- **KV3 v5** (актуальные `_c`): magic `KV3\x05`, GUID формата 16 байт, метод сжатия (0 нет, 1 LZ4 block,
+  2 zstd), заголовок с размерами буферов/дорожек, буфер 1 (дорожки + строки), буфер 2 (длины объектов +
+  дорожки + поток типов). Узлы типов 1–27 (см. `kv3.rs`). Версии 1–4 поддержаны в общем коде.
+- **VDF**: кавычки, экранирование, `//` и `/* */`, BOM, unquoted-токены; повтор ключа перезаписывает.
+
+---
+
+## 6. Проверка на `testdata`
+
+`testdata/pak01/` — `pak01_dir.vpk` + 35 чанков (~3,4 ГБ), необходимых для `chat_wheel*.txt` и
+`soundevents/` (полный набор pak01 — 71,5 ГБ, не нужен); `testdata/dota_russian/` — `pak01_dir.vpk`
+и `gameinfo.gi` языкового слоя. Тестовые данные в git не входят.
+
+```powershell
+$vpk = "testdata\pak01\pak01_dir.vpk"
+
+# все soundevents разбираются
+cargo run -- cli verify-kv3 --vpk $vpk
+
+# сводка резолвера (safe / full)
+cargo run -- cli resolve --vpk $vpk --json out_safe.json
+cargo run -- cli resolve --vpk $vpk --hero-full --json out_full.json
+
+# сборка и откат на песочнице (game/dota — junction на testdata\pak01)
+cmd /c mklink /J testdata\fake_dota\game\dota testdata\pak01
+cargo run -- cli apply --dota testdata\fake_dota
+cargo run -- cli restore --dota testdata\fake_dota
 ```
 
-Проверка UI без показа окна (сохранит `tools/ui_preview.png`):
+Ожидаемые значения на текущем testdata (совпадают с Python-эталоном из `oldproject`):
 
-```bash
-.venv/Scripts/python.exe tools/preview_ui.py
-```
+- `verify-kv3`: 955 файлов, 0 ошибок, 111 478 событий (111 271 с `vsnd_files`);
+- safe: `dota_plus` 146, `international` 238, `community` 696, `team_fans` 1960, `hero_chat` 43,
+  `taunts` 242, `seasonal_events` 101, `sprays` 1876; уникальных 5186; `pak02_dir.vpk` 8 984 176 байт;
+- full (`--hero-full`): `hero_chat` 1242, уникальных 6381;
+- предупреждения: не найдено 2 + 4 события в `chat_wheel.txt` и 23 `teamfandom.ti2021.*`;
+  пересечения `dota_plus`/`international` 77, `dota_plus`/`seasonal_events` 21,
+  `international`/`community` 18 (в full ещё `hero_chat`/`taunts` 4).
 
-Проверка всех селекторов против реального архива игры:
-
-```bash
-.venv/Scripts/python.exe -c "
-import sys; sys.path.insert(0, 'src')
-from pathlib import Path
-from core.categories import CATEGORIES
-from core.category_resolver import CategoryResolver
-from core.vpk_reader import VPKReader
-from utils.logger import GUILogger
-r = VPKReader(Path('D:/SteamLibrary/steamapps/common/dota 2 beta/game/dota/pak01_dir.vpk'))
-resolved = CategoryResolver(r, GUILogger()).resolve(list(CATEGORIES), hero_full=False)
-print({key: len(files) for key, files in resolved.items()})
-"
-```
-
-Для категорий с `ChatSelector` проверка также извлекает нужные скрипты и декомпилирует
-`soundevents/` во временную папку. Это занимает несколько секунд и не меняет файлы игры.
+`cargo test` — юнит-тесты `vdf` и `vpk::v2`.
 
 ---
 
-## 6. Ключевая логика: категории и резолвер
+## 7. GUI
 
-Категории объявлены в `src/core/categories.py` → `CATEGORIES`, а не в QWidget.
-Порядок словаря определяет порядок карточек в двух колонках. Текущие ID:
-
-| ID | По умолчанию | Основа выбора |
-|---|---|---|
-| `dota_plus` | вкл. | Общий саундборд + `dota_plus_sounds`, исключая TI/сезонные классификации |
-| `international` | вкл. | TI-пути, официальные TI12/TI13/Voice of God, `ti2021_casters_chat_wheel.txt` |
-| `community` | вкл. | `sounds/talentcontent/**/*.vsnd_c` |
-| `team_fans` | вкл. | `sounds/teamfancontent/**/*.vsnd_c` минус файлы `international` |
-| `hero_chat` | **выкл.** | Все сообщения `chat_wheel_heroes.txt`; safe mode — только `*_wheel_*` |
-| `taunts` | **выкл.** | `taunt` только в `sounds/vo` и `sounds/weapons/hero`, Siltbreaker исключён |
-| `seasonal_events` | вкл. | Точные события/сообщения + Dragon's Blood и событийные legacy-пути |
-| `sprays` | вкл. | `materials/particle/sprays/**/*.vtex_c` + `spraypaint.vsnd_c` |
-
-`PathSelector` задаёт fnmatch-паттерн, тип заглушки и необязательные исключения.
-`ChatSelector` выбирает сообщения из официальных скриптов по имени категории и/или regex.
-`CategoryResolver`:
-
-1. Определяет зависимости категорий (`team_fans` исключает файлы отдельного TI2021-набора).
-2. Через `VPKReader.extract(..., decompile=True)` извлекает нужные `chat_wheel` и `soundevents/`.
-3. Парсит VDF и KV3-подобные soundevents, разрешает `sound event -> sounds/*.vsnd_c`.
-4. Фильтрует safe/full hero mode, применяет исключения и логирует пересечения категорий.
-5. Возвращает файлы каждой категории; `SoundProcessor` объединяет их с дедупликацией.
-
-Широкий `sounds/misc/crownfall/**` использовать нельзя: он захватывает музыку и эффекты
-мини-игр. Crownfall выбирается только по официальным сообщениям.
-
-Полный hero mode неизбежно заглушает часть обычной озвучки из-за повторного использования
-файлов Valve. Пересечения других категорий также возможны: активная категория означает,
-что общий файл будет заглушён. Не обещать независимость таких файлов.
-
-Новая категория обычно требует одну запись `Category` в `CATEGORIES`; чекбокс, конфиг,
-счётчик и компоновка создаются автоматически. Сетка рассчитана на 10 пунктов (5 строк),
-при нехватке высоты появляется прокрутка. Новые селекторы проверять на реальном pak01.
+- Окно 960×868, минимум 880×720, стартует по центру; тёмная тема, вертикальный градиент фона.
+- Блоки сверху вниз: шапка (иконка, название, версия-чип) → баннер про русскую озвучку →
+  панель «ПАПКА ИГРЫ» (статус «Найдена», путь, «Изменить») → панель «ЧТО ОТКЛЮЧИТЬ»
+  (счётчик-чип, «Выбрать все»/«Снять все», сетка 2×4 карточек) → кнопки «ПРИМЕНИТЬ МОД» /
+  «Восстановить всё» → статус-строка (точка, статус, прогресс, «Журнал ▾») → сворачиваемый журнал →
+  подвал со ссылками.
+- Карточка категории (`widgets::category_card`) целиком кликабельна; у `hero_chat` есть
+  под-чекбокс «Отключить всё, включая обычные реплики» (амбер, доступен при включённой категории).
+  Состояния: hover/checked анимируются (`animate_bool_with_time`), checked-карточка подсвечивается
+  синей рамкой и тоном фона. Тултипы — описание + предупреждение категории.
+- Дизайн-система: палитра и геометрия в `gui/theme.rs` (радиусы: панель 16, карточка 12, поле 10,
+  кнопка 11; вертикальный шаг 12, боковые поля 24). Новые элементы делать только из палитры и
+  виджетов `gui/widgets.rs`, не тащить дефолтные контролы egui.
+- `style.interaction.selectable_labels = false` — текст в лейблах не выделяется мышью (иначе синие
+  блоки выделения на баннере/подписях). Текстовые поля ввода (`TextEdit`) это не затрагивает.
+- Тяжёлая работа — в `std::thread`, события (`Log`, `Progress`, `Finished`) идут через `mpsc`-канал;
+  прогресс шлётся не чаще, чем раз в 16 файлов.
+- Иконка окна и ресурс exe — из `assets/app_icon.png/.ico`.
+- Отладочный снимок: `SILENCER_SCREENSHOT=<путь.png>` (+ `SILENCER_SCREENSHOT_DELAY=<кадры>`).
+- Диалоги — `egui::Modal` (`gui/dialogs.rs`): сообщения/подтверждения, выбор пути с валидацией.
+  «Обзор…» вызывает `folder_picker::pick_folder` (IFileOpenDialog в отдельном STA-потоке).
 
 ---
 
-## 7. Сборка релиза
+## 8. Конфиг и логи
 
-```bash
-# 1. Сборка exe (результат: dist/DotaSoundSilencer.exe)
-.venv/Scripts/python.exe -m PyInstaller buildbuild.spec --clean --noconfirm
+| Что | Путь |
+|---|---|
+| `config.json` | `<папка exe>\DotaSoundSilencer\config.json`; если папка недоступна для записи — `%APPDATA%\DotaSoundSilencer\config.json` |
+| `app.log` | `%APPDATA%\DotaSoundSilencer\logs\app.log` |
 
-# 2. Проверка запуска (GUI-приложение, stderr не виден — проверять процесс)
-./dist/DotaSoundSilencer.exe & sleep 6; tasklist //FI "IMAGENAME eq DotaSoundSilencer.exe"
-
-# 3. Релизный архив = exe + tools/ (пользователю нужны оба)
-```
-
-Spec-файл пакует `src/assets` и `src/data` внутрь exe (`_MEIPASS`), поэтому код резолвит
-ассеты через `Path(__file__).parent.parent / "assets"` — в frozen-режиме это `_MEIPASS/assets`.
-`tools/` намеренно **не** пакуется (120+ МБ, лицензии) — ищется рядом с exe.
-
-Релиз на GitHub: тег `vX.Y.Z` + архив `DotaSoundSilencer_vX.Y.Z.zip` (exe + tools).
-В коде текущая версия — **v2.2** (`main_window.py`, `main.py`); последний опубликованный
-релиз на момент изменения — v2.1.0. Коммит, push и новый релиз — только по явному запросу.
+Ключи: `dota_path`, `cat_<id>` для 8 категорий, `hero_full`. Миграция: `cat_wheel_sounds` → пять
+звуковых категорий (`cat_dota_plus`, `cat_international`, `cat_community`, `cat_team_fans`,
+`cat_seasonal_events`), `cat_sprays` → `cat_sprays`; `hero_full` по умолчанию false.
 
 ---
 
-## 8. Конфиг и логи (runtime)
+## 9. Подводные камни
 
-| Что | Запуск из исходников | Запуск exe |
-|---|---|---|
-| `config.json` | `%APPDATA%\DotaSoundSilencer\` | `<папка exe>\DotaSoundSilencer\` |
-| `app.log` | `%APPDATA%\DotaSoundSilencer\logs\` | тот же `%APPDATA%` |
-
-Ключи конфига: `dota_path`, `cat_<id>` для восьми категорий и `hero_full` (bool).
-`hero_full`, `cat_hero_chat` и `cat_taunts` по умолчанию **false**.
-
-При загрузке `Config` мигрирует старые `cat_wheel_sounds` и `cat_sprays`: первый задаёт
-начальное состояние пяти новым звуковым категориям прежнего назначения, второй — `cat_sprays`.
-Уже существующие новые ключи не перезаписываются. Агрессивные функции миграция не включает.
-
----
-
-## 9. Подводные камни (важно!)
-
-1. **AudioLanguage** — 90% жалоб «не работает» = в игре не выбрана русская озвучка
-   (после патча июля 2026 это отдельная настройка). Диагностика: `game/dota/cfg/boot.vcfg`.
-2. **`vpk.exe` должен быть из Source 1 SDK**, не Source 2 — формат VPK v1.
-3. **Пин `PyQt6-Qt6==6.6.1`** не снимать без причины.
-4. **GUI-тесты**: exe — windowed-приложение, ошибки не попадают в консоль. При «молчаливом
-   падении» запускать `src/main.py` из терминала за traceback. Учитывать: тестовые окна
-   появляются на экране пользователя — он может закрыть их руками (это не падение!).
-5. **Заглушка спреев** — родная `materials/dev/transparent_*.vtex_c` из архива игры.
-   Если в игре вместо невидимого спрея артефакты (чёрный квадрат/«шахматка») — кандидаты
-   на замену: `materials/debug/debugempty_color_*.vtex_c` (извлекаются через
-   `vrf_cli -i pak01_dir.vpk -o <dir> -f <путь>`).
-6. **Soundevents нужен `-d`**: без декомпиляции остаются бинарные `.vsndevts_c`, которые
-   текущий резолвер не читает. В extracted soundevents `.wav`/`.vsnd` соответствует
-   фактический `.vsnd_c` в pak01.
-7. **Паттерны** матчатся по полному списку файлов pak01, `**` поддерживается реализацией
-   в `vpk_reader.py`. Новые паттерны всегда проверять на реальном архиве (раздел 5).
-8. После обновлений Dota 2 мод надо переприменять — по дизайну, не баг.
-9. Writer по-прежнему удаляет старый `pak02_dir.vpk` перед сборкой нового; не менять это
-   поведение попутно без необходимости.
-10. `git bash`: пути Windows в кавычках, trailing backslash перед кавычкой ломает quoting.
-    Для Python не подставлять Git Bash `/tmp`: использовать Windows-путь или `tempfile`.
+1. `AudioLanguage = russian` — без русской озвучки мод не работает.
+2. `pak02_dir.vpk` должен быть VPK **v1** (его читает `dota_russian`); `pak01` — VPK v2.
+3. `pak01_dir.vpk` сам по себе содержит только дерево; для чтения файлов нужны соответствующие
+   чанки `pak01_NNN.vpk` в той же папке (в `testdata` скопированы только необходимые 35).
+4. Бинарный KV3 в игре — версия 5 с LZ4; старый VRF 19.2 не умел тип узла 26 (UINT32_ZERO/ONE),
+   наш парсер умеет все типы 1–27.
+5. `PathSelector` без `**`: `fnmatch`-семантика (регистр не важен, `*` матчит `/`).
+6. `ChatSelector` без `categories` и `include_regex` выбирает все сообщения скрипта, прошедшие
+   `exclude_regex` (так работает `dota_plus`).
+7. После обновлений Dota 2 мод нужно применять заново — по дизайну.
+8. Release-сборка без консоли (`windows_subsystem = "windows"`); CLI-вывод смотреть из debug или через
+   перенаправление в пайп.
+9. `rfd` и подобные крейты с build-script-бинарниками не добавлять: Kaspersky ругался на build-script
+   `rfd`. Для диалогов используется `windows` crate напрямую.
+10. Не добавлять `assert!`/панику на пользовательских данных: ошибки возвращать через `Result` и
+    показывать в журнале/диалоге.
 
 ---
 
-## 10. Конвенции
+## 10. Чек-лист изменений
 
-- Язык UI и логов — русский; код и комментарии — на английском/русском вперемешку
-  (исторически), новые комментарии не добавлять без нужды.
-- Логирование только через `GUILogger` (синглтон) — оно дублируется в GUI и файл.
-  Диагностические полные списки пересечений/отсутствующих событий — через `debug()`.
-- Долгие операции — только в `ProcessWorker(QThread)`, GUI не блокировать.
-- Тестов нет; проверка = py_compile + превью UI + smoke-тест exe + верификация селекторов
-  на реальном pak01 + проверка содержимого итогового VPK. In-game эффект не считать
-  подтверждённым без ручной проверки пользователем.
-- `.gitignore`: `build/`, `dist/`, `tools/vpk`, `tools/vrf`, `*.spec`-артефакты сборки.
-- Репозиторий: https://github.com/Qoonolite/dota2-silencer-mod (ветка `master`).
+- `cargo build` без предупреждений, `cargo test` зелёный.
+- Для изменений резолвера/категорий — `verify-kv3` + `resolve` (safe и full) на `testdata`, сверка
+  количеств из §6; для изменений VPK-записи — `apply` на песочнице и проверка `pak02_dir.vpk`
+  (список и содержимое можно проверить `oldproject\tools\vrf\vrf_cli.exe --vpk_list`).
+- Для изменений GUI — снимок окна через `SILENCER_SCREENSHOT` и визуальная проверка.
+- Обновить этот файл/README при изменении поведения или структуры.

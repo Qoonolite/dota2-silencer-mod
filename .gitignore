@@ -1,26 +1,31 @@
-﻿# Python
-__pycache__/
-*.pyc
-*.pyo
-.venv/
-venv/
-ENV/
-dist/
-build/
-*.spec
-*.egg-info/
+﻿# Rust
+/target/
+**/*.rs.bk
 
-# IDE
+# Локальные тестовые данные из Dota 2 (большие VPK)
+/testdata/
+
+# Рабочие заметки (локальные, не для публикации в репозитории)
+/HANDOFF.md
+/STEAM_GUIDE.md
+
+# Архив старой Python-версии
+/oldproject/.venv/
+/oldproject/HANDOFF.md
+/oldproject/build/
+/oldproject/dist/
+/oldproject/**/__pycache__/
+/oldproject/tools/vpk/*.exe
+/oldproject/tools/vpk/*.dll
+/oldproject/tools/vrf/*.exe
+/oldproject/tools/vrf/*.dll
+/oldproject/tools/vrf/*.txt
+/oldproject/tools/ui_preview.png
+/oldproject/logs/
+
+# IDE / OS
 .idea/
 .vscode/
 *.swp
-
-# Логи
-logs/
-*.log
-
-# Большие бинарные файлы (исключаем из репозитория)
-tools/vpk/*.exe
-tools/vpk/*.dll
-tools/vrf/*.exe
-tools/vrf/*.dll
+Thumbs.db
+desktop.ini
